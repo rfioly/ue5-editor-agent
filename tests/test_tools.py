@@ -1,0 +1,134 @@
+"""工具层测试：schema 合法性、参数校验、错误回灌、结果裁剪。
+
+不需要 UE5，也不需要 pytest —— 直接 `python tests/run_all.py` 就能跑。
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ue5_agent.backends.base import BackendError
+from ue5_agent.backends.mock import MockBackend
+from ue5_agent.tools import (  # noqa: E402
+    MAX_RESULT_CHARS,
+    build_tools,
+    execute_tool,
+    tool_schemas,
+    truncate_for_model,
+)
+
+
+def test_schemas_are_openai_compatible():
+    tools = build_tools(MockBackend())
+    schemas = tool_schemas(tools)
+    assert len(schemas) == 9, f"工具数量应为 9，实际 {len(schemas)}"
+    for schema in schemas:
+        assert schema["type"] == "function"
+        fn = schema["function"]
+        assert isinstance(fn["name"], str) and fn["name"]
+        assert len(fn["description"]) > 30, f"{fn['name']} 的 description 太短，模型会选错工具"
+        assert fn["parameters"]["type"] == "object"
+        for prop in fn["parameters"].get("properties", {}).values():
+            assert prop.get("description"), "每个参数都必须有 description"
+            assert prop.get("type") in ("string", "integer", "number", "boolean", "array", "object")
+
+
+def test_spawn_actor_actually_mutates_backend():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    before = len(backend.level)
+
+    ok, text = execute_tool(tools, "spawn_actor",
+                            {"class_name": "PointLight", "location": [500, 0, 300], "label": "LampA"})
+
+    assert ok is True, text
+    assert len(backend.level) == before + 1
+    assert "LampA" in backend.actor_labels()
+    assert backend.level[-1]["location"] == [500.0, 0.0, 300.0]
+
+
+def test_missing_required_argument_returns_error_not_raise():
+    """模型忘传必填参数是最常见的失误，必须被转成可读文本回灌，而不是抛异常。"""
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "spawn_actor", {})
+    assert ok is False
+    assert "错误" in text
+    assert "class_name" in text, "错误信息里应提示缺哪个参数，模型才能自我修正"
+
+
+def test_wrong_argument_name_is_caught():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "spawn_actor", {"class_names": "PointLight"})
+    assert ok is False
+    assert "参数" in text
+
+
+def test_business_validation_message_is_actionable():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "set_actor_transform", {"actor_label": "Floor"})
+    assert ok is False
+    assert "location" in text and "rotation" in text
+
+
+def test_unknown_actor_label_is_reported():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "set_actor_transform",
+                            {"actor_label": "不存在的Actor", "location": [1, 2, 3]})
+    assert ok is False
+    assert "找不到" in text
+
+
+def test_backend_error_is_converted_to_text():
+    backend = MockBackend(fail_ops={"list_actors"})
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "list_actors", {})
+    assert ok is False
+    assert "错误" in text and "注入的故障" in text
+
+
+def test_unknown_tool_name_lists_alternatives():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "delete_everything", {})
+    assert ok is False
+    assert "list_actors" in text, "应告诉模型有哪些工具可用"
+
+
+def test_truncate_keeps_short_payload_intact():
+    payload = {"actors": [{"label": "A"}], "total_matched": 1}
+    assert truncate_for_model(payload) == '{"actors": [{"label": "A"}], "total_matched": 1}'
+
+
+def test_truncate_cuts_long_payload():
+    payload = {"actors": [{"label": f"Actor_{i}"} for i in range(5000)]}
+    text = truncate_for_model(payload)
+    assert len(text) < MAX_RESULT_CHARS + 200
+    assert "已截断" in text, "截断时必须告诉模型发生了什么，否则它会以为结果就这些"
+
+
+def test_list_actors_respects_limit():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "list_actors", {"limit": 2})
+    assert ok is True
+    assert text.count('"label"') == 2
+
+
+def test_list_actors_filters_by_class():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "list_actors", {"class_filter": "Light"})
+    assert ok is True
+    assert "DirectionalLight" in text
+    assert "Floor" not in text
+
+
+def test_backend_error_type_is_raised_by_mock_for_unknown_op():
+    backend = MockBackend()
+    try:
+        backend.call("no_such_op")
+    except BackendError as exc:
+        assert "不支持的操作" in str(exc)
+    else:
+        raise AssertionError("未知操作应当抛 BackendError")

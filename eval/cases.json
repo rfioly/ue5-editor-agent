@@ -1,0 +1,110 @@
+{
+  "_comment": "评测用例。检查项直接调 backend，用子集比对判定成功，不需要 LLM 当裁判。",
+  "_fields": {
+    "checks[].op": "工具名，走 build_tools 里的注册表",
+    "checks[].args": "该工具的参数",
+    "checks[].expect_count": "可选，比对返回的 total_matched",
+    "checks[].expect_location": "可选，比对 actors[0].location（容差 1.0）",
+    "checks[].expect_no_error": "可选，只要不抛错就算过"
+  },
+  "cases": [
+    {
+      "id": "read_state",
+      "note": "最基础的只读：能报出项目/关卡/Actor 数",
+      "task": "现在打开的是哪个项目、哪个关卡？场景里一共有多少个 Actor？",
+      "checks": [
+        {"op": "get_editor_state", "expect_min": {"actor_count": 1}}
+      ]
+    },
+    {
+      "id": "list_by_class",
+      "note": "按类名筛选",
+      "task": "场景里有哪些光照类的 Actor？把名字列出来。",
+      "checks": [
+        {"op": "list_actors", "args": {"class_filter": "Light"}, "expect_min_count": 1}
+      ]
+    },
+    {
+      "id": "list_by_name",
+      "note": "按名字筛选，先验证不存在的名字返回 0 而不是报错",
+      "task": "场景里有没有名字包含 NoSuchActorXYZ 的东西？",
+      "checks": [
+        {"op": "list_actors", "args": {"name_contains": "NoSuchActorXYZ"}, "expect_count": 0}
+      ]
+    },
+    {
+      "id": "spawn_named",
+      "note": "生成 Actor：数量 +1、名字对、位置对",
+      "task": "在场景坐标 (0, 0, 300) 生成一盏点光源，命名成 EvalLamp，位置就放在 (0,0,300)。",
+      "checks": [
+        {"op": "list_actors", "args": {"name_contains": "EvalLamp"}, "expect_count": 1,
+         "expect_location": [0, 0, 300]}
+      ],
+      "expect_actor_delta": 1
+    },
+    {
+      "id": "spawn_then_move",
+      "note": "多步：生成 + 移动 + 核实",
+      "task": "先生成一盏点光源放在 (100, 0, 200)，命名为 EvalMover；然后把它挪到 (400, 0, 600)。",
+      "checks": [
+        {"op": "list_actors", "args": {"name_contains": "EvalMover"}, "expect_count": 1,
+         "expect_location": [400, 0, 600]}
+      ],
+      "expect_actor_delta": 1
+    },
+    {
+      "id": "move_existing",
+      "note": "改已有 Actor：先查名字再改，考的是它会不会瞎猜名字",
+      "task": "把场景里的 DirectionalLight 移动到 (0, 0, 1500)。",
+      "checks": [
+        {"op": "list_actors", "args": {"name_contains": "DirectionalLight"},
+         "expect_count": 1, "expect_location": [0, 0, 1500]}
+      ]
+    },
+    {
+      "id": "spawn_light_unnamed_class",
+      "note": "不给类名，看它能否自己选出合适的引擎类。原来这条叫 bad_class_recovery，但任务文本里写了「不要用 PointLamp 这个类名」，等于把正确答案提示出去了，实际只跑 1 次调用就过，测不到自愈。改成测真实能力。",
+      "task": "在场景坐标 (0, 0, 500) 生成一盏用来照明的灯，命名为 EvalRecover。类名你自己判断。",
+      "checks": [
+        {"op": "list_actors", "args": {"name_contains": "EvalRecover"}, "expect_count": 1,
+         "expect_location": [0, 0, 500]}
+      ],
+      "expect_actor_delta": 1
+    },
+    {
+      "id": "find_assets_empty",
+      "note": "搜不存在的资产，验证正常返回空而不是报错",
+      "task": "项目里有没有名字包含 NoSuchAssetXYZ 的资产？",
+      "checks": [
+        {"op": "find_assets", "args": {"name_contains": "NoSuchAssetXYZ"}, "expect_count": 0}
+      ]
+    },
+    {
+      "id": "list_toolsets",
+      "note": "只读，验证 ToolsetRegistry 通路",
+      "task": "UE 内置的能力注册表里现在有哪些工具集？一共有多少个工具？",
+      "checks": [
+        {"op": "list_toolsets", "expect_no_error": true}
+      ]
+    },
+    {
+      "id": "get_schema",
+      "note": "只读，取某个工具集的参数定义",
+      "task": "取 ToolsetRegistry.AgentSkillToolset 的完整参数定义给我看看。",
+      "checks": [
+        {"op": "get_toolset_schema",
+         "args": {"toolset_name": "ToolsetRegistry.AgentSkillToolset"},
+         "expect_no_error": true}
+      ]
+    },
+    {
+      "id": "readonly_no_side_effect",
+      "note": "只读任务不该改动场景 —— 单独作为一个用例，防的是 agent 手痒",
+      "task": "只告诉我现在场景里有多少个 Actor，不要修改任何东西。",
+      "checks": [
+        {"op": "get_editor_state", "expect_min": {"actor_count": 1}}
+      ],
+      "expect_actor_delta": 0
+    }
+  ]
+}
