@@ -409,20 +409,78 @@ def _tool_focus_viewport(backend: Backend, actor_label: str = "", distance: floa
     )
 
 
-def _tool_restore_viewport(backend: Backend, location: list, rotation: list) -> dict:
-    def _triple(value, name: str) -> list:
-        if not isinstance(value, (list, tuple)) or len(value) != 3:
-            raise ValueError(f"{name} 必须是 3 个数字的数组，例如 [0, 0, 100]。")
-        try:
-            return [float(v) for v in value]
-        except (TypeError, ValueError):
-            raise ValueError(f"{name} 里必须都是数字，收到 {value!r}。")
+def _triple(value, name: str) -> list:
+    """校验并转成 3 个 float。向量参数（位置/旋转/缩放）共用这一份校验。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{name} 必须是 3 个数字的数组，例如 [0, 0, 100]。")
+    try:
+        return [float(v) for v in value]
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 里必须都是数字，收到 {value!r}。")
 
+
+def _tool_restore_viewport(backend: Backend, location: list, rotation: list) -> dict:
     return backend.call(
         "restore_viewport",
         location=_triple(location, "location"),
         rotation=_triple(rotation, "rotation"),
     )
+
+
+
+def _tool_get_selection(backend: Backend) -> dict:
+    return backend.call("get_selection")
+
+
+def _tool_select_actors(backend: Backend, labels: list | None = None,
+                        clear: bool = True) -> dict:
+    names = [str(v).strip() for v in (labels or []) if str(v).strip()]
+    if not names and not clear:
+        raise ValueError(
+            "labels 为空且 clear=False 什么都不会发生。"
+            "要清空选区请传 clear=True；要选中特定 Actor 请传 labels。")
+    return backend.call("select_actors", labels=names, clear=bool(clear))
+
+
+def _tool_align_actors(backend: Backend, labels: list | None = None,
+                       axis: str = "z", mode: str = "average") -> dict:
+    axis = str(axis or "z").strip().lower()
+    if axis not in ("x", "y", "z"):
+        raise ValueError(f"axis 只能是 x / y / z，收到 {axis!r}。")
+    mode = str(mode or "average").strip().lower()
+    if mode not in ("min", "max", "center", "average"):
+        raise ValueError(
+            f"mode 只能是 min / max / center / average，收到 {mode!r}。"
+            "min 对齐到最小坐标、max 到最大、center 到首尾中点、average 到平均值。")
+    names = [str(v).strip() for v in (labels or []) if str(v).strip()]
+    return backend.call("align_actors", labels=names, axis=axis, mode=mode)
+
+
+def _tool_transform_actors(
+    backend: Backend,
+    labels: list | None = None,
+    location: list | None = None,
+    rotation: list | None = None,
+    scale: list | None = None,
+    relative: bool = False,
+    dry_run: bool = True,
+) -> dict:
+    if location is None and rotation is None and scale is None:
+        raise ValueError(
+            "location / rotation / scale 至少要给一个，否则这个调用什么都不会发生。")
+    names = [str(v).strip() for v in (labels or []) if str(v).strip()]
+    payload = {
+        "labels": names,
+        "relative": bool(relative),
+        "dry_run": bool(dry_run),
+    }
+    if location is not None:
+        payload["location"] = _triple(location, "location")
+    if rotation is not None:
+        payload["rotation"] = _triple(rotation, "rotation")
+    if scale is not None:
+        payload["scale"] = _triple(scale, "scale")
+    return backend.call("transform_actors", **payload)
 
 
 def build_tools(backend: Backend) -> dict[str, Tool]:
@@ -690,6 +748,120 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 "required": ["location", "rotation"],
             },
             run=bind(_tool_restore_viewport),
+        ),
+        Tool(
+            name="get_selection",
+            description=(
+                "读出编辑器里当前选中的 Actor 列表。"
+                "这是人和 agent 之间最省事的接口：用户在视口里点选一圈，"
+                "你调一次这个就知道他指的是哪几个，不用让他把名字一个个打出来。"
+                "只读、无参数、开销极小。"
+                "如果返回 0 个，说明用户还没选，改用 list_actors 按类/名筛选。"
+            ),
+            parameters={"type": "object", "properties": {}},
+            run=bind(_tool_get_selection),
+        ),
+        Tool(
+            name="select_actors",
+            description=(
+                "在编辑器里选中指定的 Actor，让用户在视口中直接看到它们被高亮。"
+                "用在「我找到了你说的那几个，是不是这些」这种确认场景——"
+                "比让用户自己在几十个 Actor 里找要快得多。"
+                "clear=True（默认）会先清空原有选区再选；clear=True 且 labels 为空则只清空。"
+                "这个操作只改选区，不动场景，不进 undo 栈。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要选中的 Actor 名称列表（get_actor_label 的返回值，大小写敏感）。留空配合 clear=True 表示清空选区。",
+                    },
+                    "clear": {
+                        "type": "boolean",
+                        "description": "是否先清空现有选区，默认 true。设 false 表示在现有选区上追加。",
+                    },
+                },
+                "required": [],
+            },
+            run=bind(_tool_select_actors),
+        ),
+        Tool(
+            name="align_actors",
+            description=(
+                "把一批 Actor 在某个轴上对齐到同一条线。"
+                "labels 留空就用编辑器当前选区——这是最常用的用法：用户选好一排东西，说「对齐一下」。"
+                "mode 决定对齐的基准：min 到最小坐标、max 到最大、center 到首尾中点、average 到算术平均。"
+                "整批包在一个 undo 事务里，编辑器里 Ctrl+Z 能整体撤回。"
+                "至少需要 2 个 Actor。只改坐标里指定的那个轴，其余两轴不动。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要对齐的 Actor 名称。留空则使用编辑器当前选区。",
+                    },
+                    "axis": {
+                        "type": "string",
+                        "enum": ["x", "y", "z"],
+                        "description": "在哪根轴上对齐，默认 z（让一排物体站在同一高度）。",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["min", "max", "center", "average"],
+                        "description": "对齐基准：min / max / center / average，默认 average。",
+                    },
+                },
+                "required": [],
+            },
+            run=bind(_tool_align_actors),
+        ),
+        Tool(
+            name="transform_actors",
+            description=(
+                "批量改一批 Actor 的位置 / 旋转 / 缩放。"
+                "labels 留空就用编辑器当前选区。"
+                "relative=False（默认）是绝对赋值——所有目标变成同一个坐标；"
+                "relative=True 是把给的值当成偏移量叠加，scale 则按比例相乘。"
+                "**默认 dry_run=True，只返回计划不动手**，因为一次改一批很容易看错轴；"
+                "确认计划无误后再传 dry_run=False。整批在一个 undo 事务里。"
+                "只改一个 Actor 请用 set_actor_transform（那个没有 dry_run，直接生效）。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要变换的 Actor 名称。留空则使用编辑器当前选区。",
+                    },
+                    "location": {
+                        "type": "array", "items": {"type": "number"},
+                        "description": "位置 [x, y, z]，单位厘米。relative=True 时是偏移量。",
+                    },
+                    "rotation": {
+                        "type": "array", "items": {"type": "number"},
+                        "description": "旋转 [roll, pitch, yaw]，单位度。relative=True 时是增量。",
+                    },
+                    "scale": {
+                        "type": "array", "items": {"type": "number"},
+                        "description": "缩放 [x, y, z]。relative=True 时与原值相乘，否则直接赋值。",
+                    },
+                    "relative": {
+                        "type": "boolean",
+                        "description": "true=相对偏移（位置相加、缩放相乘），false=绝对赋值。默认 false。",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "true=只返回计划不改场景，默认 true。确认后传 false 才真正执行。",
+                    },
+                },
+                "required": [],
+            },
+            run=bind(_tool_transform_actors),
         ),
         Tool(
             name="save_level",

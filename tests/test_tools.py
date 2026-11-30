@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 27, f"工具数量应为 27，实际 {len(schemas)}"
+    assert len(schemas) == 31, f"工具数量应为 31，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]
@@ -343,3 +343,109 @@ def test_set_material_params_batch_rejects_actor_labels_inside_pairs():
         "pairs": [{"asset": "Floor", "params": {"Roughness": 0.1}}]})
     assert ok is False
     assert "/Game" in text
+
+
+def test_get_selection_tool_exposes_what_the_backend_says():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    backend.call("select_actors", labels=["Floor"])
+    ok, text = execute_tool(tools, "get_selection", {})
+    assert ok is True, text
+    assert "Floor" in text
+    assert '"count": 1' in text
+
+
+def test_select_actors_tool_rejects_an_empty_noop_call():
+    """labels 为空 + clear=False 是什么都不会发生的一次调用，要当场说清楚。"""
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "select_actors", {"labels": [], "clear": False})
+    assert ok is False, text
+    assert "clear" in text
+
+
+def test_select_actors_tool_drops_blank_labels():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "select_actors", {"labels": ["Floor", "  ", ""]})
+    assert ok is True, text
+    assert '"count": 1' in text
+
+
+def test_align_actors_tool_rejects_a_bad_axis_before_hitting_the_backend():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "align_actors", {"axis": "w"})
+    assert ok is False, text
+    assert "axis" in text
+    # 校验在工具层就挡住，不该把这次调用记进后端
+    assert not any(op == "align_actors" for op, _ in backend.call_log)
+
+
+def test_align_actors_tool_rejects_a_bad_mode():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "align_actors", {"mode": "median"})
+    assert ok is False, text
+    assert "median" in text
+
+
+def test_align_actors_tool_uses_the_selection_when_labels_are_omitted():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    backend.call("select_actors", labels=["Floor", "DirectionalLight"])
+    ok, text = execute_tool(tools, "align_actors", {"axis": "z", "mode": "min"})
+    assert ok is True, text
+    assert '"count": 2' in text
+    # DirectionalLight 原本在 z=1000，对齐到 min 之后应该落到 0
+    assert backend.level[1]["location"][2] == 0.0
+
+
+def test_transform_actors_tool_requires_one_component():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "transform_actors", {"labels": ["Floor"]})
+    assert ok is False, text
+    assert "至少要给一个" in text
+
+
+def test_transform_actors_tool_rejects_a_malformed_vector():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "transform_actors",
+                            {"labels": ["Floor"], "location": [1, 2]})
+    assert ok is False, text
+    assert "location" in text
+    assert "3 个数字" in text
+
+
+def test_transform_actors_tool_defaults_to_dry_run():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    before = [list(a["location"]) for a in backend.level]
+    ok, text = execute_tool(tools, "transform_actors",
+                            {"labels": ["Floor"], "location": [9.0, 9.0, 9.0]})
+    assert ok is True, text
+    assert '"dry_run": true' in text
+    assert [list(a["location"]) for a in backend.level] == before
+
+
+def test_transform_actors_tool_applies_when_dry_run_is_false():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "transform_actors",
+                            {"labels": ["Floor"], "location": [9.0, 9.0, 9.0],
+                             "dry_run": False})
+    assert ok is True, text
+    assert backend.level[0]["location"] == [9.0, 9.0, 9.0]
+
+
+def test_transform_actors_tool_negative_scale_is_allowed():
+    """负缩放是合法的镜像手段，不该被当成非法输入挡下来。"""
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "transform_actors",
+                            {"labels": ["Floor"], "scale": [-1.0, 1.0, 1.0],
+                             "dry_run": False})
+    assert ok is True, text
+    assert backend.level[0]["scale"] == [-1.0, 1.0, 1.0]

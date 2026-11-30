@@ -15,12 +15,16 @@ no C++ plugin to compile, no files dropped into your project, no `.uproject` edi
 DeepSeek / OpenAI / any OpenAI-compatible model, and exposes the same tool set as an **MCP server**
 so Claude Code / Cursor / Trae can drive the editor too.
 
-27 tools · 119 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+31 tools · 145 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
 
 Beyond spawning and moving actors, it can rename and duplicate them, read and write properties
 through dot paths (`light_component.intensity`), search assets with class filtering, save the
 level on demand, and move the editor viewport to a specific actor — always with an explicit
 `restore_viewport` to put the camera back. Destructive operations default to a dry run.
+
+It can also read what you have selected in the viewport and act on that directly — `get_selection`,
+`select_actors`, `align_actors`, `transform_actors`. That is the shortest path between a human
+pointing at something and an agent changing it: no label needs to be typed out.
 
 It also works on assets, not just level actors: rename, duplicate and delete packages, inspect
 what an asset actually contains, and — critically — ask who references it before you touch it
@@ -57,7 +61,7 @@ engine's setters can return `False` after a write that actually succeeded.
 | 引擎 | UE 5.8.2（正式发布版） |
 | 操作系统 | Windows 10 / 11 |
 | 通信通道 | Python Remote Execution（组播 `239.0.0.1:6766`） |
-| 验证状态 | 27 个工具全部对真实编辑器实测通过 |
+| 验证状态 | 31 个工具全部对真实编辑器实测通过 |
 
 ---
 
@@ -71,7 +75,7 @@ python -m ue5_agent.cli check          # 连真实编辑器，打印引擎/项�
 python run_demo_live.py                # 无 API Key 也能跑：agent 会真实修改当前关卡
 python run_demo_live.py --dry-run      # 只看剧本，不动编辑器
 python run_demo.py                     # 纯离线：假引擎 + 假模型，完全不碰 UE
-python tests\run_all.py                # 119 个测试用例，零依赖
+python tests\run_all.py                # 145 个测试用例，零依赖
 python eval\run_eval.py --self-test    # 跑分器自检，不需要 UE / API Key
 python eval\run_eval.py                # 对真引擎+真模型跑评测（需要 API Key）
 python -m ue5_agent.mcp_server         # 以 MCP server 方式启动（stdio）
@@ -192,7 +196,7 @@ python -m ue5_agent.cli check
 ┌──────────────────────────────┐
 │  Python agent 进程（客户端）   │
 │  ├── agent.py    核心循环     │  ← 发消息 → 收工具调用 → 执行 → 回灌 → 再发
-│  ├── tools.py   27 个工具     │  ← schema + 参数校验 + 结果裁剪
+│  ├── tools.py   31 个工具     │  ← schema + 参数校验 + 结果裁剪
 │  ├── llm.py      LLM 调用     │  ← OpenAI 兼容（DeepSeek/通义/GLM/Kimi/OpenAI）
 │  └── backends/   后端         │  ← remote_exec(真引擎) / mock(假引擎)
 └───────────────┬──────────────┘
@@ -271,7 +275,7 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 
 ---
 
-## 六、二十七个工具
+## 六、三十一个工具
 
 | 工具 | 作用 | 备注 |
 |---|---|---|
@@ -297,6 +301,10 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 | `screenshot` | 从视口相机拍一张图，返回 PNG 路径 | 只读。见下节 |
 | `focus_viewport` | 把视口相机挪到某个 Actor 上 | **有副作用**，改的是用户正看的画面 |
 | `restore_viewport` | 把相机精确设回给定坐标 | 用来撤销 `focus_viewport` |
+| `get_selection` | 读编辑器里当前选中的 Actor | 人和 agent 之间最省事的接口 |
+| `select_actors` | 在编辑器里选中/追加选中一批 Actor | 只动选区，不动场景，不进 undo 栈 |
+| `align_actors` | 把一批 Actor 对齐到某个轴上的同一个值 | 留空 labels 就用选区；至少 2 个；只改指定轴 |
+| `transform_actors` | 批量移动/旋转/缩放 | **默认 dry_run**。只改一个请用 `set_actor_transform` |
 | `save_level` | 显式落盘 | **不自动保存**。见下节 |
 | `run_python` | 编辑器内执行任意 Python | **兜底** |
 | `list_toolsets` | 列出 ToolsetRegistry 里注册了哪些能力集合 | 只读 |
@@ -371,6 +379,44 @@ Force Delete：不检查引用、会关掉资产编辑器、不进撤销栈。�
 （`/Game/X/Copied.Copied`），`AssetData.package_name` 不带（`/Game/X/Copied`），
 工具对外统一用后者。内部比对前先 `split(".")[0]` 归一化，否则传进来的路径匹配不上。
 另外 Asset label 与资产路径是两回事，把 `DirectionalLight` 当路径传会被参数校验挡住。
+
+### 选区：为什么不让你报 label
+
+`get_selection` 是这个仓库里最不起眼、但用得最多的一个工具。它做的事只有一件：
+把编辑器里当前选中的 Actor 读出来。
+
+为什么值得单独做：任何「批量」操作都需要先指认一批对象，而指认方式有两种 ——
+报名字，或者点选。报名字要求调用方先把 label 全部查对，点选则是人已经在做的事。
+后者几乎总是更快，也更不容易错：`DirectionalLight` 和 `DirectionalLight2` 差一个字符，
+报错起来是两个完全不同的对象。
+
+所以 `align_actors` / `transform_actors` / `delete_actors` 这些批量工具的 `labels`
+参数**留空时自动用选区**。流程就是：人在视口里点几下 → agent 问「你选了啥」→ 直接动手。
+
+`select_actors` 则是反方向：让 agent 在编辑器里选中东西，用户能直接看到高亮，
+不用去大纲里找。它只动选区，不动场景，也不进 undo 栈 —— 所以不需要 dry_run。
+
+**一个真机踩出来的坑**：`set_selected_level_actors` 的 docstring 是
+"Clear the current world editor selection and select the provided actors" ——
+它是**替换**不是追加。想往现有选区上加东西，只能逐个 `set_actor_selection_state(actor, True)`。
+我们第一版把 `clear=False` 实现成再调一次 `set_selected_level_actors`，结果点第二个就把第一个丢了。
+（测试桩也照抄了这个语义，否则离线全过、线上丢对象。）
+
+### `align_actors` 与 `transform_actors`：两种批量改，两种默认
+
+| | `align_actors` | `transform_actors` |
+|---|---|---|
+| 改几个轴 | 只改你指定的那一个，另两轴原样 | 你给哪组就改哪组 |
+| 默认干不干 | 直接干（对齐是个「收敛到同一个值」的幂等操作） | **默认 `dry_run=True`** |
+| 为什么 | 对齐错了 Ctrl+Z 一下就回去，且结果肉眼可见 | 一次改一批，轴看错一位就是全场飞散 |
+
+`transform_actors` 的 `relative` 有个不对称的地方，值得单独记住：
+`location` / `rotation` 是**相加**，`scale` 是**相乘**。因为在相对模式下，「往右挪 100」
+和「放大两倍」本来就是两种运算 —— 缩放如果也相加，`[1,1,1] + [2,2,2] = [3,3,3]` 显然不是任何人的本意。
+
+`align_actors` 的四种 mode 里，`average` 和 `center` 经常被当成一回事，但它们不同：
+三个点 `0 / 90 / 100`，`average` 给 63.333，`center` 给 50（最大最小中点）。
+代码里这两个分支是分开写的，测试也分别断言。
 
 ### 材质实例批量改参：三个把「静默成功」堵死的设计
 
@@ -561,12 +607,12 @@ ToolCallAsyncResultString
 | 同名 Actor 歧义检测 — 按预期报错且不改动场景 | 已对真实编辑器实测 |
 | agent 循环、防死循环、重复调用守卫 | 已实测（9 用例） |
 | 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（22 用例） |
-| 生成代码的语法 | 已实测（45 个样本全覆盖） |
+| 生成代码的语法 | 已实测（54 个样本全覆盖） |
 | 生成代码的**实际执行**（注入假 unreal 真跑一遍） | 已实测（能抓运行时错误，不只是语法错误） |
 | 哨兵结果解析（嵌套字典、字符串内花括号、转义引号、粘日志） | 已实测 |
 | MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（14 用例 + 真子进程验证） |
 
-合计 **119 个测试用例，零第三方依赖**。
+合计 **145 个测试用例，零第三方依赖**。
 
 ### 还剩什么没验
 
@@ -726,6 +772,26 @@ ToolCallAsyncResultString
     `/Game/__ProbeMI__` 一直报 `delete_directory: False`，因为里头还躺着资产。
     正确顺序是：`list_assets` 逐个 `load_asset` + `delete_loaded_asset`，
     然后才 `EditorAssetLibrary.delete_directory(root)`。
+29. **`set_selected_level_actors` 是替换，不是追加**。它的 docstring 写得很清楚：
+    *"Clear the current world editor selection and select the provided actors"* —— 先清空、再选中。
+    所以「往现有选区上再加一个」不能用它，得逐个 `set_actor_selection_state(actor, True)`。
+    我们第一版就是这么错的：`clear=False` 时又调了一次 `set_selected_level_actors`，
+    真机上点第二个 Actor 就把第一个丢了。测试桩必须复现「先清空」这个语义，
+    否则离线测试和线上行为一致地错。
+
+30. **参数校验要放在「取目标」之前**。`align_actors` 最初先解析 labels / 选区，再校验 `axis`。
+    于是传 `axis="w"` 时，报出来的是「对齐至少要 2 个 Actor，当前只有 0 个」—— 一句完全指向
+    场景状态的话。调用方（尤其是不看源码的模型）会去查场景里到底有几个 Actor，
+    而不是回头改自己的参数。顺序应当是：**先校验参数，再碰世界状态**。
+
+31. **`average` 和 `center` 不是一回事**。三个点 `0 / 90 / 100`：`average` = 63.333…，
+    `center` = 50。听上去都是「居中」，但一个是均值、一个是极值中点。两种都要，
+    就别用一个名字糊过去；两种都写，测试就得分别断言，否则改坏一个也发现不了。
+
+32. **三位小数不够用**。`align_actors` 的 `target` 一开始 `round(..., 3)`。平均数 63.3333
+    被截成 63.333，调用方拿这个值回写时落点和「真正对齐到的位置」差 0.0003。
+    在编辑器里看不出来，但如果拿它去算相对位移，误差会累积。改成 `round(..., 6)`。
+
 
 ---
 
@@ -749,7 +815,7 @@ ue5-agent/
 │   ├── config.py                 配置
 │   ├── llm.py                    LLM 客户端（零依赖）+ ScriptedLLM（测试用假模型）
 │   ├── agent.py                  核心循环 + 守卫 + 轨迹记录
-│   ├── tools.py                  27 个工具 + 校验 + 裁剪
+│   ├── tools.py                  31 个工具 + 校验 + 裁剪
 │   ├── mcp_server.py             MCP 服务器（stdio），复用同一套工具
 │   ├── cli.py                    demo / check / once / chat
 │   └── backends/
@@ -760,8 +826,8 @@ ue5-agent/
     ├── run_all.py                零依赖测试运行器
     ├── fake_unreal.py            假 unreal 模块，用于离线真跑生成的代码
     ├── test_agent_loop.py        9 用例
-    ├── test_tools.py             30 用例
-    ├── test_remote_exec_backend.py  66 用例
+    ├── test_tools.py             41 用例
+    ├── test_remote_exec_backend.py  81 用例
     └── test_mcp_server.py        14 用例
 ```
 

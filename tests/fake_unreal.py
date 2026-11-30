@@ -57,6 +57,8 @@ class _Actor:
         self._label = label
         self._cls = cls
         self._loc = Vector()
+        self._rot = Rotator()
+        self._scale = Vector(1.0, 1.0, 1.0)
         self._props = {"light_component": _PropBag({"intensity": 6.0, "cast_shadows": True})}
 
     def get_actor_label(self):
@@ -74,11 +76,19 @@ class _Actor:
     def set_actor_location(self, vec, sweep=False, teleport=False):
         self._loc = vec
 
+    # 旋转和缩放必须真的存下来：批量对齐/变换的模板会「先读原值、算新值、再写」，
+    # 桩里如果 set 是空实现，测试就只能验「没抛异常」，验不出算得对不对。
+    def get_actor_rotation(self):
+        return self._rot
+
     def set_actor_rotation(self, rot, teleport=False):
-        pass
+        self._rot = rot
+
+    def get_actor_scale3d(self):
+        return self._scale
 
     def set_actor_scale3d(self, vec):
-        pass
+        self._scale = vec
 
     # UObject 的反射式属性访问。截图模板要靠这两个把组件和贴图塞进 Actor。
     def get_editor_property(self, name, default=None):
@@ -245,9 +255,32 @@ class _ActorSubsystem:
         import copy
 
         self.actors = copy.deepcopy(type(self).actors)
+        self.selected: list = []
 
     def get_all_level_actors(self):
         return list(self.actors)
+
+    # ---- 选区 ----
+    # 真引擎的选区是「对象引用」而不是 label，桩也照抄这一点：
+    # 如果桩用 label 存选区，改名之后选区就断了，而真引擎里选区是跟着对象走的。
+    def get_selected_level_actors(self):
+        return [a for a in self.selected if a in self.actors]
+
+    def set_selected_level_actors(self, actors):
+        # 真引擎这个方法会先清空再选中（docstring: "Clear the current world editor
+        # selection and select the provided actors"），桩必须照抄，否则「追加」
+        # 会被测成分替换 —— 线上就成了点第二个把第一个丢掉。
+        self.selected = list(actors)
+
+    def set_actor_selection_state(self, actor, should_be_selected):
+        if should_be_selected:
+            if actor not in self.selected:
+                self.selected.append(actor)
+        elif actor in self.selected:
+            self.selected.remove(actor)
+
+    def clear_actor_selection_set(self):
+        self.selected = []
 
     def spawn_actor_from_class(self, cls, loc, rot):
         _Actor._counter += 1
@@ -273,6 +306,8 @@ class _ActorSubsystem:
             dup._loc = Vector(actor._loc.x + offset.x,
                               actor._loc.y + offset.y,
                               actor._loc.z + offset.z)
+        dup._rot = Rotator(actor._rot.roll, actor._rot.pitch, actor._rot.yaw)
+        dup._scale = Vector(actor._scale.x, actor._scale.y, actor._scale.z)
         # 引擎的自动编号行为：同名会加后缀，这里简化成直接追加计数，够测试用
         _Actor._counter += 1
         dup._label = f"{actor._label}{_Actor._counter}"

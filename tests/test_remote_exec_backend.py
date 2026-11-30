@@ -63,6 +63,17 @@ SAMPLE_CALLS = [
     ("restore_viewport", {"location": [1.5, -2.5, 3.25],
                           "rotation": [-10.0, -25.0, 137.5]}),
     ("find_assets", {"path": "/Game", "class_name": "Material", "limit": 5}),
+    # ---- 第六轮：选区 / 批量对齐 / 批量变换 ----
+    ("get_selection", {}),
+    ("select_actors", {}),
+    ("select_actors", {"labels": ["Floor", "带 空格 的名"], "clear": False}),
+    ("align_actors", {}),
+    ("align_actors", {"labels": ["Floor", "Sun"], "axis": "x", "mode": "min"}),
+    ("align_actors", {"axis": "y", "mode": "center"}),
+    ("transform_actors", {}),
+    ("transform_actors", {"labels": ["Floor"], "location": [0, 0, 100],
+                          "rotation": [0, 0, 45], "scale": [2, 2, 2]}),
+    ("transform_actors", {"location": [0, 0, 50], "relative": True, "dry_run": False}),
     # ---- 第三轮新增的 5 个资产操作 ----
     ("rename_asset", {"source": "/Game/Props/SM_Chair",
                       "destination": "/Game/Props/SM_Chair_01"}),
@@ -137,7 +148,7 @@ def test_generated_body_has_no_template_escape_leftovers():
                             "$recursive", "$load_assets", "$asset",
                             "$pattern", "$replacement",
                             "$scalars", "$vectors", "$textures", "$switches",
-                            "$pairs"):
+                            "$pairs", "$clear", "$axis", "$mode", "$relative"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -1405,5 +1416,286 @@ def test_set_material_params_batch_refuses_a_non_instance_in_the_batch():
             "dry_run": False})
         assert payload["ok"] is False, payload
         assert "不是材质实例" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+# ---- 第六轮：选区 / 批量对齐 / 批量变换 ----
+
+def test_get_selection_reads_what_the_user_clicked():
+    """选区工具的核心价值：用户不用口述 label，agent 直接问"你选了啥"。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.set_selected_level_actors([sub.actors[0], sub.actors[1]])
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "get_selection", {})
+        assert payload["ok"] is True, payload
+        result = payload["result"]
+        assert result["count"] == 2, result
+        labels = [a["label"] for a in result["actors"]]
+        assert labels == ["Floor", "Sun"], labels
+        # 每条都要带 class 和 location，否则模型没法判断这是不是它要找的东西
+        assert result["actors"][0]["class"] == "StaticMeshActor"
+        assert result["actors"][0]["location"] == [0.0, 0.0, 0.0]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_get_selection_says_so_when_nothing_is_selected():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.clear_actor_selection_set()
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "get_selection", {})
+        assert payload["ok"] is True, payload
+        assert payload["result"]["count"] == 0
+        # 空选区不能只返回 0 就完事——要指个下一步，否则模型会去猜
+        assert "list_actors" in payload["result"]["note"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_select_actors_actually_moves_the_editor_selection():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "select_actors", {"labels": ["Sun"]})
+        assert payload["ok"] is True, payload
+        assert payload["result"]["count"] == 1
+        assert [a.get_actor_label() for a in sub.get_selected_level_actors()] == ["Sun"]
+        # clear=True 是默认值，再选一批应当把旧的顶掉而不是叠加
+        payload = _run(backend, "select_actors", {"labels": ["Floor"]})
+        assert payload["result"]["count"] == 1
+        assert [a.get_actor_label() for a in sub.get_selected_level_actors()] == ["Floor"]
+        # clear=False 则是追加
+        payload = _run(backend, "select_actors", {"labels": ["Sun"], "clear": False})
+        assert payload["result"]["count"] == 2, payload
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_select_actors_with_no_labels_and_clear_empties_the_selection():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.set_selected_level_actors(list(sub.actors))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "select_actors", {"labels": [], "clear": True})
+        assert payload["ok"] is True, payload
+        assert payload["result"]["count"] == 0
+        assert sub.get_selected_level_actors() == []
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_select_actors_reports_a_missing_label_without_touching_the_selection():
+    """一条坏名字不该让选区变成一半新一半旧——那是比报错更难查的状态。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.set_selected_level_actors([sub.actors[0]])
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "select_actors", {"labels": ["Floor", "不存在的东西"]})
+        assert payload["ok"] is False, payload
+        assert "不存在的东西" in payload["error"]
+        assert [a.get_actor_label() for a in sub.get_selected_level_actors()] == ["Floor"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_align_actors_moves_everything_onto_one_axis():
+    """对齐只改指定轴，另外两轴必须原样保留——这条最容易写错。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.actors[0].set_actor_location(fake_unreal.Vector(10.0, 20.0, 30.0))
+    sub.actors[1].set_actor_location(fake_unreal.Vector(-10.0, 50.0, 70.0))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "align_actors",
+                       {"labels": ["Floor", "Sun"], "axis": "z", "mode": "max"})
+        assert payload["ok"] is True, payload
+        result = payload["result"]
+        assert result["target"] == 70.0, result
+        assert result["count"] == 2
+        assert [round(a.get_actor_location().z, 3) for a in sub.actors] == [70.0, 70.0]
+        # x / y 不能被顺手改掉
+        assert round(sub.actors[0].get_actor_location().x, 3) == 10.0
+        assert round(sub.actors[0].get_actor_location().y, 3) == 20.0
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_align_actors_average_mode_uses_the_mean_not_the_middle():
+    """average 和 center 在三点分布上是不同的，必须真的算平均。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.actors.append(fake_unreal._Actor("Extra", "StaticMeshActor"))
+    sub.actors[0].set_actor_location(fake_unreal.Vector(0.0, 0.0, 0.0))
+    sub.actors[1].set_actor_location(fake_unreal.Vector(0.0, 0.0, 90.0))
+    sub.actors[2].set_actor_location(fake_unreal.Vector(0.0, 0.0, 100.0))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        avg = _run(backend, "align_actors",
+                   {"labels": ["Floor", "Sun", "Extra"], "axis": "z", "mode": "average"})
+        # 三个点的平均值是 63.33…，不是中点 50 —— 这两种模式必须真的不同
+        assert abs(avg["result"]["target"] - (190.0 / 3.0)) < 1e-5, avg
+        # average 已经把三个都挪到 63.333 了，测 center 之前要把位置摆回去
+        sub.actors[0].set_actor_location(fake_unreal.Vector(0.0, 0.0, 0.0))
+        sub.actors[1].set_actor_location(fake_unreal.Vector(0.0, 0.0, 90.0))
+        sub.actors[2].set_actor_location(fake_unreal.Vector(0.0, 0.0, 100.0))
+        center = _run(backend, "align_actors",
+                      {"labels": ["Floor", "Sun", "Extra"], "axis": "z", "mode": "center"})
+        assert center["result"]["target"] == 50.0, center
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_align_actors_falls_back_to_the_editor_selection():
+    """labels 留空就用选区，这是这个工具最主要的用法。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.actors[0].set_actor_location(fake_unreal.Vector(0.0, 0.0, 0.0))
+    sub.actors[1].set_actor_location(fake_unreal.Vector(0.0, 0.0, 500.0))
+    sub.set_selected_level_actors(list(sub.actors))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "align_actors", {"axis": "z", "mode": "min"})
+        assert payload["ok"] is True, payload
+        assert payload["result"]["count"] == 2
+        assert [round(a.get_actor_location().z, 3) for a in sub.actors] == [0.0, 0.0]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_align_actors_refuses_a_single_target():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "align_actors", {"labels": ["Floor"], "axis": "z"})
+        assert payload["ok"] is False, payload
+        assert "至少" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_align_actors_rejects_an_unknown_axis():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "align_actors", {"axis": "w", "mode": "min"})
+        assert payload["ok"] is False, payload
+        assert "axis" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_transform_actors_defaults_to_dry_run_and_touches_nothing():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.actors[0].set_actor_location(fake_unreal.Vector(1.0, 2.0, 3.0))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "transform_actors",
+                       {"labels": ["Floor"], "location": [0.0, 0.0, 900.0]})
+        assert payload["ok"] is True, payload
+        assert payload["result"]["dry_run"] is True
+        assert payload["result"]["count"] == 1
+        planned = payload["result"]["would_change"][0]
+        assert planned["location"] == [1.0, 2.0, 3.0]
+        assert planned["location_after"] == [0.0, 0.0, 900.0]
+        # 关键：预演不能真改
+        assert round(sub.actors[0].get_actor_location().z, 3) == 3.0
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_transform_actors_relative_adds_instead_of_replacing():
+    """relative=True 时 location 是偏移量、scale 是乘数，两者语义不同。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.actors[0].set_actor_location(fake_unreal.Vector(100.0, 0.0, 0.0))
+    sub.actors[0].set_actor_scale3d(fake_unreal.Vector(1.0, 1.0, 1.0))
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "transform_actors",
+                       {"labels": ["Floor"], "location": [50.0, 0.0, 0.0],
+                        "scale": [2.0, 2.0, 2.0], "relative": True, "dry_run": False})
+        assert payload["ok"] is True, payload
+        assert round(sub.actors[0].get_actor_location().x, 3) == 150.0
+        assert round(sub.actors[0].get_actor_scale3d().x, 3) == 2.0
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_transform_actors_absolute_mode_sets_the_same_value_on_everyone():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "transform_actors",
+                       {"labels": ["Floor", "Sun"], "rotation": [0.0, 0.0, 90.0],
+                        "dry_run": False})
+        assert payload["ok"] is True, payload
+        for actor in sub.actors:
+            assert round(actor.get_actor_rotation().yaw, 3) == 90.0
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_transform_actors_requires_at_least_one_component():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "transform_actors", {"labels": ["Floor"]})
+        assert payload["ok"] is False, payload
+        assert "至少要给一个" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_transform_actors_reports_when_there_is_no_target_at_all():
+    """既不给 labels 又没有任何选中 —— 要说清楚，而不是静默成功 0 个。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    sub = fake_unreal._ActorSubsystem()
+    sub.clear_actor_selection_set()
+    fake_unreal.install(actor_subsystem=sub)
+    try:
+        payload = _run(backend, "transform_actors", {"location": [0.0, 0.0, 10.0]})
+        assert payload["ok"] is False, payload
+        assert "没有任何目标" in payload["error"]
     finally:
         fake_unreal.uninstall()

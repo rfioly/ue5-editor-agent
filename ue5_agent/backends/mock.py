@@ -46,10 +46,18 @@ def _write_gradient_png(path: str, width: int, height: int) -> None:
 
 
 def _default_level() -> list[dict]:
+    """三层场景：地面、平行光、天空。rotation 与 scale 都写全。
+
+    批量对齐/变换要读改 rotation 和 scale，缺字段的桩会让「先读后写」的模板
+    在离线就 KeyError——而真机上是不会的，那种差异比测试失败更难查。
+    """
     return [
-        {"label": "Floor", "class": "StaticMeshActor", "location": [0.0, 0.0, 0.0]},
-        {"label": "DirectionalLight", "class": "DirectionalLight", "location": [0.0, 0.0, 1000.0]},
-        {"label": "SkyAtmosphere", "class": "SkyAtmosphere", "location": [0.0, 0.0, 0.0]},
+        {"label": "Floor", "class": "StaticMeshActor",
+         "location": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
+        {"label": "DirectionalLight", "class": "DirectionalLight",
+         "location": [0.0, 0.0, 1000.0], "rotation": [0.0, -45.0, 0.0], "scale": [1.0, 1.0, 1.0]},
+        {"label": "SkyAtmosphere", "class": "SkyAtmosphere",
+         "location": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
     ]
 
 
@@ -141,6 +149,7 @@ class MockBackend(Backend):
         self.asset_referencers: dict[str, list[str]] = _default_referencers()
         self.props: dict[str, dict] = _default_props()
         self.material_params: dict[str, dict] = _default_material_params()
+        self.selection: list[str] = []
         self.spawn_count = 0
         self.saved_count = 0
         self.viewport_camera: tuple[list[float], list[float]] = (
@@ -213,6 +222,8 @@ class MockBackend(Backend):
             "label": label or f"{class_name}_{self.spawn_count}",
             "class": class_name,
             "location": loc,
+            "rotation": [float(v) for v in (rotation or [0.0, 0.0, 0.0])],
+            "scale": [1.0, 1.0, 1.0],
         }
         self.level.append(entry)
         return {"spawned": entry, "actor_count": len(self.level)}
@@ -604,6 +615,143 @@ class MockBackend(Backend):
         }
 
     # ---- 删除 / 复制 / 改名 ----
+    # ---- 选区 / 批量对齐 / 批量变换 ----
+    def _op_get_selection(self, **_: Any) -> dict:
+        picked = []
+        for label in self.selection:
+            hit = [a for a in self.level if a["label"] == label]
+            if hit:
+                picked.append({"label": hit[0]["label"], "class": hit[0]["class"],
+                               "location": list(hit[0]["location"])})
+        note = ("[mock] 编辑器里当前选中的 Actor" if picked
+                else "[mock] 编辑器里当前没有选中任何 Actor")
+        return {"count": len(picked), "actors": picked, "note": note}
+
+    def _op_select_actors(self, labels: list[str] | None = None, clear: bool = True) -> dict:
+        labels = [str(v) for v in (labels or [])]
+        if not labels:
+            if not clear:
+                # 既没给名字又不许清空：什么都没发生，直说。
+                return {"count": len(self.selection),
+                        "selected": [{"label": lb, "class": self._find(lb)["class"]}
+                                     for lb in self.selection],
+                        "note": "[mock] labels 为空且 clear=False，选区保持原样"}
+            self.selection = []
+            return {"count": 0, "selected": [], "note": "[mock] 已清空选区"}
+        # 先全部校验，再动选区：半途失败留下一个残缺选区比直接报错更难查。
+        for lb in labels:
+            self._find(lb)
+        if clear:
+            self.selection = []
+        for lb in labels:
+            if lb not in self.selection:
+                self.selection.append(lb)
+        return {"count": len(self.selection),
+                "selected": [{"label": lb, "class": self._find(lb)["class"]}
+                             for lb in self.selection],
+                "note": "[mock] 已在编辑器里选中这些 Actor"}
+
+    def _resolve_targets(self, labels: list[str] | None) -> list[dict]:
+        """labels 为空 = 用当前选区。这是对齐/变换两个工具共同的取目标规则。"""
+        labels = [str(v) for v in (labels or [])]
+        if labels:
+            return [self._find(lb) for lb in labels]
+        if not self.selection:
+            raise BackendError(
+                "[mock] 没有任何目标：既没传 labels，编辑器里也没有选中 Actor")
+        return [self._find(lb) for lb in self.selection]
+
+    def _op_align_actors(self, labels: list[str] | None = None,
+                         axis: str = "z", mode: str = "average") -> dict:
+        if axis not in ("x", "y", "z"):
+            raise BackendError(f"[mock] axis 只能是 x / y / z，收到 '{axis}'")
+        if mode not in ("min", "max", "center", "average"):
+            raise BackendError(
+                f"[mock] mode 只能是 min / max / center / average，收到 '{mode}'")
+        targets = self._resolve_targets(labels)
+        if len(targets) < 2:
+            raise BackendError(
+                f"[mock] 对齐至少要 2 个 Actor，当前只有 {len(targets)} 个")
+        ai = {"x": 0, "y": 1, "z": 2}[axis]
+        values = [t["location"][ai] for t in targets]
+        if mode == "min":
+            target_value = min(values)
+        elif mode == "max":
+            target_value = max(values)
+        elif mode == "center":
+            target_value = (min(values) + max(values)) / 2.0
+        else:
+            target_value = sum(values) / float(len(values))
+        moved = []
+        for actor in targets:
+            before = list(actor["location"])
+            after = list(before)
+            after[ai] = target_value
+            actor["location"] = after
+            moved.append({"label": actor["label"],
+                          "from": [round(v, 3) for v in before],
+                          "to": [round(v, 3) for v in after]})
+        return {"axis": axis, "mode": mode, "target": round(target_value, 6),
+                "count": len(moved), "moved": moved, "note": "[mock] 已对齐"}
+
+    def _op_transform_actors(
+        self,
+        labels: list[str] | None = None,
+        location: list[float] | None = None,
+        rotation: list[float] | None = None,
+        scale: list[float] | None = None,
+        relative: bool = False,
+        dry_run: bool = True,
+    ) -> dict:
+        def triple(value, field):
+            if value is None:
+                return None
+            if len(value) != 3:
+                raise BackendError(f"[mock] {field} 必须是 3 个数字")
+            return [float(v) for v in value]
+
+        dloc = triple(location, "location")
+        drot = triple(rotation, "rotation")
+        dscl = triple(scale, "scale")
+        if dloc is None and drot is None and dscl is None:
+            raise BackendError(
+                "[mock] location / rotation / scale 至少要给一个")
+        targets = self._resolve_targets(labels)
+        plan = []
+        for actor in targets:
+            entry = {
+                "label": actor["label"],
+                "location": list(actor["location"]),
+                "rotation": list(actor.get("rotation") or [0.0, 0.0, 0.0]),
+                "scale": list(actor.get("scale") or [1.0, 1.0, 1.0]),
+            }
+            if dloc is not None:
+                entry["location_after"] = (
+                    [round(entry["location"][i] + dloc[i], 3) for i in range(3)]
+                    if relative else [round(v, 3) for v in dloc])
+            if drot is not None:
+                entry["rotation_after"] = (
+                    [round(entry["rotation"][i] + drot[i], 3) for i in range(3)]
+                    if relative else [round(v, 3) for v in drot])
+            if dscl is not None:
+                entry["scale_after"] = (
+                    [round(entry["scale"][i] * dscl[i], 3) for i in range(3)]
+                    if relative else [round(v, 3) for v in dscl])
+            plan.append(entry)
+        if dry_run:
+            return {"dry_run": True, "relative": relative, "count": len(plan),
+                    "would_change": plan, "note": "[mock] 预演，什么都没改"}
+        for actor, entry in zip(targets, plan):
+            if "location_after" in entry:
+                actor["location"] = list(entry["location_after"])
+            if "rotation_after" in entry:
+                actor["rotation"] = list(entry["rotation_after"])
+            if "scale_after" in entry:
+                actor["scale"] = list(entry["scale_after"])
+        applied = [{"label": a["label"], "location": list(a["location"])} for a in targets]
+        return {"dry_run": False, "relative": relative,
+                "count": len(applied), "applied": applied, "note": "[mock] 已变换"}
+
     def _op_delete_actors(self, labels: list[str] | None = None, dry_run: bool = True) -> dict:
         labels = [str(v) for v in (labels or [])]
         if not labels:
@@ -636,6 +784,8 @@ class MockBackend(Backend):
             "label": label,
             "class": src["class"],
             "location": [src["location"][i] + delta[i] for i in range(3)],
+            "rotation": list(src.get("rotation") or [0.0, 0.0, 0.0]),
+            "scale": list(src.get("scale") or [1.0, 1.0, 1.0]),
         }
         self.level.append(dup)
         self.props[label] = copy.deepcopy(self.props.get(actor_label, {}))

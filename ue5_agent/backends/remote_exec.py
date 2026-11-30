@@ -229,6 +229,243 @@ _result = {"ok": True, "result": {
 }}
 """
 
+# ---- 选区：编辑器里选了什么，agent 就能操作什么 ----
+# 这是人和 agent 之间最自然的一个接口：用户在视口里 Ctrl+点一圈，
+# 然后说"把这些对齐/挪一下/重新选一批"，不用先口述一堆 label。
+TPL_GET_SELECTION = """
+import unreal
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_sel = _subsys.get_selected_level_actors()
+_picked = []
+for _a in _sel:
+    try:
+        _p = _a.get_actor_location()
+        _picked.append({
+            "label": _a.get_actor_label(),
+            "class": _a.get_class().get_name(),
+            "location": [round(_p.x, 3), round(_p.y, 3), round(_p.z, 3)],
+        })
+    except Exception:
+        continue
+_result = {"ok": True, "result": {
+    "count": len(_picked),
+    "actors": _picked,
+    "note": (_picked and "这些是编辑器里当前选中的 Actor。"
+             or "编辑器里当前没有选中任何 Actor，请先在视口里点选，或改用 list_actors。"),
+}}
+"""
+
+# labels 为空且 clear 为真时清空选区；labels 非空时先把选区清掉再选新的（clear 默认真）。
+TPL_SELECT_ACTORS = """
+import unreal
+_labels = $labels
+_clear = $clear
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+if _clear and not _labels:
+    _subsys.clear_actor_selection_set()
+    _result = {"ok": True, "result": {
+        "count": 0, "selected": [], "note": "已清空选区。",
+    }}
+else:
+    _by_label = {}
+    for _a in _subsys.get_all_level_actors():
+        try:
+            _by_label.setdefault(_a.get_actor_label(), []).append(_a)
+        except Exception:
+            continue
+    _targets = []
+    _missing = []
+    _ambiguous = []
+    for _lb in _labels:
+        _hit = _by_label.get(_lb) or []
+        if not _hit:
+            _missing.append(_lb)
+        elif len(_hit) > 1:
+            _ambiguous.append("%s(x%d)" % (_lb, len(_hit)))
+        else:
+            _targets.append(_hit[0])
+    if _missing or _ambiguous:
+        raise ValueError(
+            "选区没有改变。找不到：%s；重名无法确定：%s。请先用 list_actors 确认。"
+            % (", ".join(_missing) or "无", ", ".join(_ambiguous) or "无"))
+    # set_selected_level_actors 的 docstring 是 "Clear the current world editor
+    # selection and select the provided actors" —— 它是替换，不是追加。
+    # 想往现有选区上加东西，只能逐个 set_actor_selection_state(actor, True)。
+    if _clear:
+        _subsys.clear_actor_selection_set()
+    if _targets:
+        if _clear:
+            _subsys.set_selected_level_actors(_targets)
+        else:
+            for _t in _targets:
+                _subsys.set_actor_selection_state(_t, True)
+    _now = _subsys.get_selected_level_actors()
+    _result = {"ok": True, "result": {
+        "count": len(_now),
+        "selected": [{"label": _a.get_actor_label(),
+                      "class": _a.get_class().get_name()} for _a in _now],
+        "note": "已在编辑器里选中这些 Actor，用户现在能直接在视口里看到它们被高亮。",
+    }}
+"""
+
+# ---- 批量对齐 ----
+# labels 空 = 用当前选区；axis = x/y/z；mode 决定对齐基准。
+# 一次改多个 Actor，所以整个操作包在一个 undo 事务里，Ctrl+Z 能整体撤回。
+TPL_ALIGN_ACTORS = """
+import unreal
+_labels = $labels
+_axis = $axis
+_mode = $mode
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+# 参数校验放在取目标之前：否则传个错 axis，报出来的却是「只有 0 个 Actor」，
+# 调用方会去查场景而不是查自己的参数。
+if _axis not in ("x", "y", "z"):
+    raise ValueError("axis 只能是 x / y / z，收到 '%s'" % _axis)
+if _mode not in ("min", "max", "center", "average"):
+    raise ValueError("mode 只能是 min / max / center / average，收到 '%s'" % _mode)
+if _labels:
+    _by_label = {}
+    for _a in _subsys.get_all_level_actors():
+        try:
+            _by_label.setdefault(_a.get_actor_label(), []).append(_a)
+        except Exception:
+            continue
+    _actors = []
+    _missing = []
+    for _lb in _labels:
+        _hit = _by_label.get(_lb) or []
+        if not _hit:
+            _missing.append(_lb)
+        else:
+            _actors.extend(_hit)
+    if _missing:
+        raise ValueError("以下 Actor 找不到：%s。请先用 list_actors 确认。" % ", ".join(_missing))
+else:
+    _actors = list(_subsys.get_selected_level_actors())
+if len(_actors) < 2:
+    raise ValueError(
+        "对齐至少要 2 个 Actor，当前只有 %d 个。请在视口里多选几个，或传 labels。"
+        % len(_actors))
+_ai = {"x": 0, "y": 1, "z": 2}[_axis]
+_locs = []
+for _a in _actors:
+    _p = _a.get_actor_location()
+    _locs.append([_p.x, _p.y, _p.z])
+_values = [row[_ai] for row in _locs]
+if _mode == "min":
+    _target = min(_values)
+elif _mode == "max":
+    _target = max(_values)
+elif _mode == "center":
+    _target = (min(_values) + max(_values)) / 2.0
+else:
+    _target = sum(_values) / float(len(_values))
+_moved = []
+with unreal.ScopedEditorTransaction("UE5 Agent: 对齐 %d 个 Actor" % len(_actors)):
+    for _i, _a in enumerate(_actors):
+        _new = list(_locs[_i])
+        _new[_ai] = _target
+        _a.set_actor_location(unreal.Vector(_new[0], _new[1], _new[2]), False, True)
+        _moved.append({"label": _a.get_actor_label(),
+                       "from": [round(v, 3) for v in _locs[_i]],
+                       "to": [round(v, 3) for v in _new]})
+_result = {"ok": True, "result": {
+    "axis": _axis, "mode": _mode,
+    # 保留 6 位：average 模式下 3 位会把 63.3333… 截成 63.333，
+    # 调用方拿这个回写时会和实际写入值差一点，看起来像"对齐没对齐干净"。
+    "target": round(_target, 6),
+    "count": len(_moved),
+    "moved": _moved,
+    "note": "整批在一个 undo 事务里，编辑器里 Ctrl+Z 可以整体撤回。",
+}}
+"""
+
+# ---- 批量变换 ----
+# 与单目标 set_actor_transform 的区别：这里有 dry_run、有事务、可以相对移动。
+TPL_TRANSFORM_ACTORS = """
+import unreal
+_labels = $labels
+_dloc = $location
+_drot = $rotation
+_dscl = $scale
+_relative = $relative
+_dry = $dry_run
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+if _labels:
+    _by_label = {}
+    for _a in _subsys.get_all_level_actors():
+        try:
+            _by_label.setdefault(_a.get_actor_label(), []).append(_a)
+        except Exception:
+            continue
+    _actors = []
+    _missing = []
+    for _lb in _labels:
+        _hit = _by_label.get(_lb) or []
+        if not _hit:
+            _missing.append(_lb)
+        else:
+            _actors.extend(_hit)
+    if _missing:
+        raise ValueError("以下 Actor 找不到：%s。请先用 list_actors 确认。" % ", ".join(_missing))
+else:
+    _actors = list(_subsys.get_selected_level_actors())
+if not _actors:
+    raise ValueError("没有任何目标：既没传 labels，编辑器里也没有选中 Actor。")
+if _dloc is None and _drot is None and _dscl is None:
+    raise ValueError("location / rotation / scale 至少要给一个，否则这个调用什么都不会发生。")
+_plan = []
+for _a in _actors:
+    _p = _a.get_actor_location()
+    _r = _a.get_actor_rotation()
+    _s = _a.get_actor_scale3d()
+    _entry = {
+        "label": _a.get_actor_label(),
+        "location": [round(_p.x, 3), round(_p.y, 3), round(_p.z, 3)],
+        "rotation": [round(_r.roll, 3), round(_r.pitch, 3), round(_r.yaw, 3)],
+        "scale": [round(_s.x, 3), round(_s.y, 3), round(_s.z, 3)],
+    }
+    if _dloc is not None:
+        _entry["location_after"] = ([round(_entry["location"][_i] + _dloc[_i], 3) for _i in range(3)]
+                                    if _relative
+                                    else [round(float(v), 3) for v in _dloc])
+    if _drot is not None:
+        _entry["rotation_after"] = ([round(_entry["rotation"][_i] + _drot[_i], 3) for _i in range(3)]
+                                    if _relative
+                                    else [round(float(v), 3) for v in _drot])
+    if _dscl is not None:
+        _entry["scale_after"] = ([round(_entry["scale"][_i] * _dscl[_i], 3) for _i in range(3)]
+                                 if _relative
+                                 else [round(float(v), 3) for v in _dscl])
+    _plan.append(_entry)
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True, "relative": _relative,
+        "count": len(_plan), "would_change": _plan,
+        "note": "这是预演，什么都没改。确认后传 dry_run=False 才真正执行。",
+    }}
+else:
+    with unreal.ScopedEditorTransaction("UE5 Agent: 变换 %d 个 Actor" % len(_actors)):
+        for _i, _a in enumerate(_actors):
+            _e = _plan[_i]
+            if "location_after" in _e:
+                _a.set_actor_location(unreal.Vector(*_e["location_after"]), False, True)
+            if "rotation_after" in _e:
+                _a.set_actor_rotation(unreal.Rotator(*_e["rotation_after"]), False)
+            if "scale_after" in _e:
+                _a.set_actor_scale3d(unreal.Vector(*_e["scale_after"]))
+    _applied = []
+    for _a in _actors:
+        _p = _a.get_actor_location()
+        _applied.append({"label": _a.get_actor_label(),
+                         "location": [round(_p.x, 3), round(_p.y, 3), round(_p.z, 3)]})
+    _result = {"ok": True, "result": {
+        "dry_run": False, "relative": _relative,
+        "count": len(_applied), "applied": _applied,
+        "note": "整批在一个 undo 事务里，编辑器里 Ctrl+Z 可以整体撤回。",
+    }}
+"""
+
 # 下面这几个模板共用同一种开头：按 label 找唯一 Actor，判重后拒绝。
 # 重复 label 在 UE 里是合法的（set_actor_label 不会去重），每个模板都必须自己判重，
 # 否则就会静默改到第一个匹配上——最难查的那类 bug。所以这里刻意重复而不是抽公共函数：
@@ -1630,6 +1867,32 @@ class RemoteExecutionBackend(Backend):
                 scalars=json.dumps(kwargs.get("scalars") or {}, ensure_ascii=False, default=str),
                 vectors=json.dumps(kwargs.get("vectors") or {}, ensure_ascii=False, default=str),
                 dry_run=bool(kwargs.get("dry_run", True)))
+        if op == "get_selection":
+            return build(TPL_GET_SELECTION)
+        if op == "select_actors":
+            labels = [str(v) for v in (kwargs.get("labels") or [])]
+            return render(TPL_SELECT_ACTORS,
+                          labels=json.dumps(labels, ensure_ascii=False),
+                          clear=bool(kwargs.get("clear", True)))
+        if op == "align_actors":
+            labels = [str(v) for v in (kwargs.get("labels") or [])]
+            return render(TPL_ALIGN_ACTORS,
+                          labels=json.dumps(labels, ensure_ascii=False),
+                          axis=_s(kwargs.get("axis") or "z"),
+                          mode=_s(kwargs.get("mode") or "average"))
+        if op == "transform_actors":
+            labels = [str(v) for v in (kwargs.get("labels") or [])]
+
+            def _vec3(key):
+                value = kwargs.get(key)
+                return json.dumps([float(v) for v in value]) if value else "None"
+
+            return render(TPL_TRANSFORM_ACTORS,
+                          labels=json.dumps(labels, ensure_ascii=False),
+                          location=_vec3("location"), rotation=_vec3("rotation"),
+                          scale=_vec3("scale"),
+                          relative=bool(kwargs.get("relative", False)),
+                          dry_run=bool(kwargs.get("dry_run", True)))
         if op == "delete_actors":
             labels = [str(v) for v in (kwargs.get("labels") or [])]
             return render(TPL_DELETE_ACTORS,
