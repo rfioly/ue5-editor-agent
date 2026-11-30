@@ -15,7 +15,12 @@ no C++ plugin to compile, no files dropped into your project, no `.uproject` edi
 DeepSeek / OpenAI / any OpenAI-compatible model, and exposes the same tool set as an **MCP server**
 so Claude Code / Cursor / Trae can drive the editor too.
 
-10 tools · 62 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+18 tools · 78 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+
+Beyond spawning and moving actors, it can rename and duplicate them, read and write properties
+through dot paths (`light_component.intensity`), search assets with class filtering, save the
+level on demand, and move the editor viewport to a specific actor — always with an explicit
+`restore_viewport` to put the camera back. Destructive operations default to a dry run.
 
 | | |
 |---|---|
@@ -40,7 +45,7 @@ so Claude Code / Cursor / Trae can drive the editor too.
 | 引擎 | UE 5.8.2（正式发布版） |
 | 操作系统 | Windows 10 / 11 |
 | 通信通道 | Python Remote Execution（组播 `239.0.0.1:6766`） |
-| 验证状态 | 10 个工具全部对真实编辑器实测通过 |
+| 验证状态 | 18 个工具全部对真实编辑器实测通过 |
 
 ---
 
@@ -54,7 +59,7 @@ python -m ue5_agent.cli check          # 连真实编辑器，打印引擎/项�
 python run_demo_live.py                # 无 API Key 也能跑：agent 会真实修改当前关卡
 python run_demo_live.py --dry-run      # 只看剧本，不动编辑器
 python run_demo.py                     # 纯离线：假引擎 + 假模型，完全不碰 UE
-python tests\run_all.py                # 62 个测试用例，零依赖
+python tests\run_all.py                # 78 个测试用例，零依赖
 python eval\run_eval.py --self-test    # 跑分器自检，不需要 UE / API Key
 python eval\run_eval.py                # 对真引擎+真模型跑评测（需要 API Key）
 python -m ue5_agent.mcp_server         # 以 MCP server 方式启动（stdio）
@@ -175,7 +180,7 @@ python -m ue5_agent.cli check
 ┌──────────────────────────────┐
 │  Python agent 进程（客户端）   │
 │  ├── agent.py    核心循环     │  ← 发消息 → 收工具调用 → 执行 → 回灌 → 再发
-│  ├── tools.py   10 个工具     │  ← schema + 参数校验 + 结果裁剪
+│  ├── tools.py   18 个工具     │  ← schema + 参数校验 + 结果裁剪
 │  ├── llm.py      LLM 调用     │  ← OpenAI 兼容（DeepSeek/通义/GLM/Kimi/OpenAI）
 │  └── backends/   后端         │  ← remote_exec(真引擎) / mock(假引擎)
 └───────────────┬──────────────┘
@@ -254,7 +259,7 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 
 ---
 
-## 六、十个工具
+## 六、十八个工具
 
 | 工具 | 作用 | 备注 |
 |---|---|---|
@@ -262,12 +267,56 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 | `list_actors` | 列出关卡 Actor（名称/类名/位置），支持筛选 | 只读。改任何东西前必须先用它拿准确名称 |
 | `spawn_actor` | 生成 Actor（类名 + 位置 + 旋转 + 命名） | 写操作，可 Ctrl+Z |
 | `set_actor_transform` | 改位置/旋转/缩放 | 写操作 |
-| `find_assets` | 在 `/Game` 下搜资产 | 只读。找的是资产不是关卡对象 |
+| `delete_actors` | 删 Actor | **默认 dry_run**，只报告会删什么。见下节 |
+| `duplicate_actor` | 复制 Actor，可给新名字和相对位移 | 写操作 |
+| `rename_actor` | 改 Actor 的 label，写完回读校验 | 写操作 |
+| `get_actor_props` | 读属性，支持 `light_component.intensity` 这种点路径 | 只读。逐条报错，一条坏路径不影响其余 |
+| `set_actor_props` | 写属性（点路径），写完回读 | 写操作。`applied` 是回读值，不是它以为写了什么 |
+| `find_assets` | 在 `/Game` 下搜资产，可按类过滤 | 只读。返回 path + class，另有类型统计 |
 | `screenshot` | 从视口相机拍一张图，返回 PNG 路径 | 只读。见下节 |
+| `focus_viewport` | 把视口相机挪到某个 Actor 上 | **有副作用**，改的是用户正看的画面 |
+| `restore_viewport` | 把相机精确设回给定坐标 | 用来撤销 `focus_viewport` |
+| `save_level` | 显式落盘 | **不自动保存**。见下节 |
 | `run_python` | 编辑器内执行任意 Python | **兜底** |
 | `list_toolsets` | 列出 ToolsetRegistry 里注册了哪些能力集合 | 只读 |
 | `get_toolset_schema` | 取某个 toolset 的完整参数 schema | 只读 |
 | `call_toolset_tool` | 调用 ToolsetRegistry 里的工具 | 写操作视具体工具而定 |
+
+### 三个刻意做成「不顺手」的工具
+
+多数工具是越顺手越好，这三个反过来——因为它们能造成的破坏不可撤销。
+
+**`delete_actors` 默认 `dry_run=True`。** 远程执行里删掉的 Actor 不进编辑器的撤销栈
+（`ScopedEditorTransaction` 只在同一段脚本内有效，调用一返回就没法 Ctrl+Z 了）。
+所以默认行为只返回 `would_delete` 清单，要真删必须显式传 `dry_run: false`。
+另外：一批里只要有一个名字找不到，整批拒绝，不删一半——删一半留一半会让调用方
+无法判断当前处于什么状态。
+
+**`set_actor_props` 的返回值是回读值。** UE 有一堆 setter 会静默忽略非法值、
+或者做了 clamp/取整之后照旧返回成功。所以写完必须再 `get_editor_property` 一遍，
+`applied` 里放的是读回来的实际值。如果所有路径都失败，它会报错而不是返回一个
+`applied: {}` 的「成功」。
+
+**`save_level` 不自动调用。** agent 每改一步就落盘，一旦某步改错就再没有回退余地；
+而编辑器内的撤销栈在远程执行里并不可靠。什么时候保存由调用方判断。
+用户手动跑 `focus_viewport` 挪完相机、再 `restore_viewport` 放回去，
+中间任何一步都不会碰文件。
+
+### `focus_viewport` 与 `restore_viewport`：为什么要两个工具
+
+挪视口是**有副作用**的操作——它改的是用户此刻正在看的画面。所以没有把它塞进
+`screenshot` 里偷偷执行，而是拆成独立工具，让调用方明确知道自己在改变什么。
+
+配套的坑：`focus_viewport` 不带 `actor_label` 时会对准整个场景的包围盒中心。
+但如果关卡里有 Landscape，它的坐标常是 `-100800 ~ 75600` 这个量级，
+算出来的中心点会落到十几万单位外的荒野上，视口一挪过去画面全是地形。
+所以包围盒计算会先剔掉 `Landscape` / `SkyAtmosphere` / `ExponentialHeightFog` /
+`WorldPartitionMiniMap` / `SkyLight` 这些「跨世界」的背景类（实机踩过才加的）。
+
+还原也必须用 `restore_viewport` 精确设坐标，不能拿「不带 label 的 `focus_viewport`」
+当还原用——那会重新框一遍包围盒，落在哪算哪（实测把相机从 `[-200,0,92]` 甩到了
+`[-12600.91, -12600.0, -3264.58]`）。
+
 
 ### `screenshot`：让 agent 自己看结果
 
@@ -364,17 +413,25 @@ ToolCallAsyncResultString
 | `spawn_actor` — 真实生成 PointLight，关卡 Actor 数 +1 | 已对真实编辑器实测 |
 | `set_actor_transform` — 真实把 Actor 移到新坐标 | 已对真实编辑器实测 |
 | `screenshot` — 从视口相机拍出 960×540 PNG，临时 Actor 清理干净 | 已对真实编辑器实测 |
+| `delete_actors` — 默认 dry_run 只报告、`dry_run:false` 才真删，Actor 数 148→147 | 已对真实编辑器实测 |
+| `duplicate_actor` — 复制 DirectionalLight 并按相对位移偏移 300，Actor 数 +1 | 已对真实编辑器实测 |
+| `rename_actor` — 改名并回读校验 | 已对真实编辑器实测 |
+| `get_actor_props` — 点路径读到 `light_component.intensity = 6.0`，坏路径只进 errors | 已对真实编辑器实测 |
+| `set_actor_props` — 写入 3.5 回读 3.5，还原 6.0 回读 6.0 | 已对真实编辑器实测 |
+| `save_level` — `save_current_level()` 返回 True | 已对真实编辑器实测 |
+| `focus_viewport` / `restore_viewport` — 挪走后精确还原回 `[-200,0,92]` yaw=180 | 已对真实编辑器实测 |
+| `find_assets` — 310 条真实资产，带 class 与类型统计 | 已对真实编辑器实测 |
 | `get_toolset_schema` — 拿到工具完整参数定义 | 已对真实编辑器实测 |
 | `call_toolset_tool` — 成功调用 ListSkills 并拿到返回值 | 已对真实编辑器实测 |
 | 同名 Actor 歧义检测 — 按预期报错且不改动场景 | 已对真实编辑器实测 |
 | agent 循环、防死循环、重复调用守卫 | 已实测（9 用例） |
 | 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（16 用例） |
-| 生成代码的语法 | 已实测（16 个样本全覆盖） |
+| 生成代码的语法 | 已实测（33 个样本全覆盖） |
 | 生成代码的**实际执行**（注入假 unreal 真跑一遍） | 已实测（能抓运行时错误，不只是语法错误） |
 | 哨兵结果解析（嵌套字典、字符串内花括号、转义引号、粘日志） | 已实测 |
 | MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（14 用例 + 真子进程验证） |
 
-合计 **62 个测试用例，零第三方依赖**。
+合计 **78 个测试用例，零第三方依赖**。
 
 ### 还剩什么没验
 
@@ -435,6 +492,38 @@ ToolCallAsyncResultString
     两条路都是「不报错、不出文件」，很容易误以为是自己路径写错了。
     截图最终走的是 `SceneCapture2D` + transient RenderTarget（见第六节）。
 
+11. **世界分区关卡的包围盒会把相机甩到荒野上**。`AiNpcGame` 关卡里 Landscape 在
+    `-100800 ~ 75600` 这个量级，把它算进场景包围盒后中心点落在 12 万单位外，
+    「对准整个场景」的 `focus_viewport` 直接把视口开到一片荒地，
+    `screenshot` 的 `scene_bounds` 兜底路径同理。现在两个模板都会先剔掉
+    `Landscape` / `SkyAtmosphere` / `ExponentialHeightFog` / `WorldPartitionMiniMap` /
+    `SkyLight` 这些跨度等于整个世界的背景类，剔完没有可用对象才退回全集。
+
+12. **「还原视口」不能用「对准整个场景」这个动作**。`focus_viewport` 不带 label 时
+    每次都重新算一遍包围盒，把它当还原用会越还原越偏（实测把相机从 `[-200,0,92]`
+    甩到了 `[-12600.91, -12600.0, -3264.58]`）。所以单独做了 `restore_viewport`，
+    直接设坐标，不做任何推断。
+
+13. **统计要在截断之前做**。`find_assets` 原来在 append 之后立刻 break，
+    于是 `total_matched` 变成「给了你几条」，`class_summary` 也退化成「前 N 条的类型分布」。
+    模型看到这个数字会以为整个目录就这么多资产。现在先跑完整个循环做统计，
+    再按 limit 切返回数组，另给 `returned` 和 `truncated` 两个字段。
+
+14. **`save_current_level()` 有前置条件**。它的 docstring 写着
+    "Must already be saved at lease once to have a valid path"——关卡从没手动存过盘时
+    它会返回 False。所以 `save_level` 工具在两处都失败时会明确提示「先手动另存为一次」，
+    而不是干巴巴报一句失败。
+
+15. **PIE 不适合做成工具**。`editor_request_begin_play()` 是异步的（调用后立刻查
+    `is_in_play_in_editor()` 仍是 False），而 PIE 期间资产子系统的 `make_directory` /
+    `list_assets` / `load_asset` 全部失效、`get_all_level_actors()` 也拿不到正常结果。
+    开着 PIE 的编辑器等于其他工具全废，所以这条线彻底放弃了。
+
+16. **`_ActorSubsystem` 的假实现必须深拷贝**。测试桩原来是 `list(类属性)`，
+    只复制了列表、里面还是同一批对象实例；而改名/改属性是就地修改对象，
+    于是一个测试把 `Floor` 改名成「地板」之后，后面所有测试都找不到 `Floor` 了。
+    必须 `copy.deepcopy`。
+
 ---
 
 ## 九、文件清单
@@ -457,7 +546,7 @@ ue5-agent/
 │   ├── config.py                 配置
 │   ├── llm.py                    LLM 客户端（零依赖）+ ScriptedLLM（测试用假模型）
 │   ├── agent.py                  核心循环 + 守卫 + 轨迹记录
-│   ├── tools.py                  10 个工具 + 校验 + 裁剪
+│   ├── tools.py                  18 个工具 + 校验 + 裁剪
 │   ├── mcp_server.py             MCP 服务器（stdio），复用同一套工具
 │   ├── cli.py                    demo / check / once / chat
 │   └── backends/
@@ -469,7 +558,7 @@ ue5-agent/
     ├── fake_unreal.py            假 unreal 模块，用于离线真跑生成的代码
     ├── test_agent_loop.py        9 用例
     ├── test_tools.py             16 用例
-    ├── test_remote_exec_backend.py  23 用例
+    ├── test_remote_exec_backend.py  39 用例
     └── test_mcp_server.py        14 用例
 ```
 

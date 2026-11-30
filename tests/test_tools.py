@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 10, f"工具数量应为 10，实际 {len(schemas)}"
+    assert len(schemas) == 18, f"工具数量应为 18，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]

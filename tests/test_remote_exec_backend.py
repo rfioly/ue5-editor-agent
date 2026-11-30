@@ -42,6 +42,27 @@ SAMPLE_CALLS = [
     ("get_toolset_schema", {"toolset_name": "ToolsetRegistry.AgentSkillToolset"}),
     ("call_toolset_tool", {"toolset_name": "T", "tool_name": "N", "arguments": {"k": 1}}),
     ("call_toolset_tool", {"toolset_name": "T", "tool_name": "N", "arguments": {}}),
+    # ---- 第二轮新增的 7 个操作 ----
+    ("delete_actors", {"labels": ["Floor"]}),
+    ("delete_actors", {"labels": ["Floor", "带 空格"], "dry_run": False}),
+    ("duplicate_actor", {"actor_label": "Floor"}),
+    ("duplicate_actor", {"actor_label": "Floor", "new_label": "副本", "offset": [200, 0, 0]}),
+    ("rename_actor", {"actor_label": "Floor", "new_label": "地板"}),
+    ("get_actor_props", {"actor_label": "Floor", "paths": ["light_component.intensity"]}),
+    ("get_actor_props", {"actor_label": "Floor", "paths": ["tags", "不存在的属性"]}),
+    ("set_actor_props", {"actor_label": "Floor",
+                        "properties": {"light_component.intensity": 8.0}}),
+    ("set_actor_props", {"actor_label": "Floor",
+                        "properties": {"light_component.intensity": 1.5,
+                                       "light_component.cast_shadows": False}}),
+    ("save_level", {}),
+    ("focus_viewport", {}),
+    ("focus_viewport", {"actor_label": "Floor", "distance": 300.0}),
+    ("restore_viewport", {"location": [-200.0, 0.0, 92.0],
+                          "rotation": [0.0, 0.0, 180.0]}),
+    ("restore_viewport", {"location": [1.5, -2.5, 3.25],
+                          "rotation": [-10.0, -25.0, 137.5]}),
+    ("find_assets", {"path": "/Game", "class_name": "Material", "limit": 5}),
 ]
 
 
@@ -75,7 +96,10 @@ def test_generated_body_has_no_template_escape_leftovers():
         assert "{{" not in body, f"{op} 生成的代码里出现 '{{'，模板转义有误"
         for placeholder in ("$class_filter", "$name_contains", "$class_name",
                             "$actor_label", "$toolset_name", "$tool_name", "$code",
-                            "$width", "$height", "$out_dir", "$file_name", "$fov"):
+                            "$width", "$height", "$out_dir", "$file_name", "$fov",
+                            "$labels", "$dry_run", "$new_label", "$offset",
+                            "$paths", "$properties", "$distance",
+                            "$location", "$rotation"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -443,3 +467,342 @@ def test_screenshot_falls_back_to_scene_bounds_when_viewport_is_unavailable():
     assert payload is not None, f"没有产生哨兵结果：{buffer.getvalue()[:300]!r}"
     assert payload["ok"] is True, payload.get("error")
     assert payload["result"]["camera_source"] == "scene_bounds"
+
+
+# --------------------------------------------------------------------------
+# 第二轮新增的 7 个操作
+# --------------------------------------------------------------------------
+
+def _run(backend, op, kwargs):
+    """跑一段生成的代码并取回哨兵 payload。调用方负责 install/uninstall。"""
+    import io
+    import contextlib
+
+    body = backend._build_body(op, kwargs)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        exec(compile(body, f"<{op}>", "exec"), {"__name__": "__test__"})
+    return RemoteExecutionBackend._extract_payload(
+        [{"type": "Info", "output": buffer.getvalue()}])
+
+
+def test_delete_actors_defaults_to_dry_run_and_deletes_nothing():
+    """默认必须是预演。删 Actor 不进 undo 栈，模型失手一次就是永久损失。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    before = [a.get_actor_label() for a in sub.get_all_level_actors()]
+    try:
+        payload = _run(backend, "delete_actors", {"labels": ["Floor"]})
+        after_preview = [a.get_actor_label() for a in sub.get_all_level_actors()]
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["dry_run"] is True
+        assert payload["result"]["count"] == 1
+        assert payload["result"]["would_delete"][0]["label"] == "Floor"
+        assert after_preview == before, "dry_run 竟然真的删了东西"
+
+        payload = _run(backend, "delete_actors", {"labels": ["Floor"], "dry_run": False})
+        after_real = [a.get_actor_label() for a in sub.get_all_level_actors()]
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["dry_run"] is False
+        assert "Floor" not in after_real
+        assert len(after_real) == len(before) - 1
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_delete_actors_refuses_whole_batch_when_one_label_is_missing():
+    """一个名字找不到就整体拒绝。删一半留一半会让调用方无法判断当前状态。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    before = [a.get_actor_label() for a in sub.get_all_level_actors()]
+    try:
+        payload = _run(backend, "delete_actors",
+                       {"labels": ["Floor", "根本不存在"], "dry_run": False})
+        assert payload["ok"] is False
+        assert "根本不存在" in payload["error"]
+        assert [a.get_actor_label() for a in sub.get_all_level_actors()] == before, \
+            "校验没过却已经动过 Actor 了"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_duplicate_actor_applies_offset_and_new_label():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    sub.actors[0].set_actor_location(fake_unreal.Vector(100.0, 0.0, 0.0))
+    try:
+        payload = _run(backend, "duplicate_actor",
+                       {"actor_label": "Floor", "new_label": "FloorCopy",
+                        "offset": [200.0, 0.0, 0.0]})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["source"] == "Floor"
+        assert result["duplicated"]["label"] == "FloorCopy"
+        # offset 是相对位移，不是绝对坐标——这是最容易被误用的点
+        assert result["duplicated"]["location"] == [300.0, 0.0, 0.0]
+        assert "FloorCopy" in [a.get_actor_label() for a in sub.get_all_level_actors()]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_actor_verifies_the_new_label():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    try:
+        payload = _run(backend, "rename_actor", {"actor_label": "Floor", "new_label": "地板"})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["old_label"] == "Floor"
+        assert payload["result"]["new_label"] == "地板"
+        assert "地板" in [a.get_actor_label() for a in sub.get_all_level_actors()]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_get_actor_props_walks_dot_paths_and_reports_per_path_errors():
+    """点路径下钻是这个工具的全部价值：Actor 本身没有 intensity，在 light_component 上。
+
+    而且必须逐条报错——一条路径写错不该让另外几条读成功的一起丢掉。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "get_actor_props",
+                       {"actor_label": "Floor",
+                        "paths": ["light_component.intensity", "不存在的属性"]})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["properties"]["light_component.intensity"] == 6.0
+        assert "不存在的属性" in result["errors"]
+        assert "light_component.intensity" not in result["errors"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_actor_props_reads_back_the_applied_value():
+    """写完必须回读。UE 有一堆 setter 会静默忽略非法值，报「成功」是撒谎。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    try:
+        payload = _run(backend, "set_actor_props",
+                       {"actor_label": "Floor",
+                        "properties": {"light_component.intensity": 8.5}})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["applied"]["light_component.intensity"] == 8.5
+        assert payload["result"]["failed"] == {}
+        # 真的写进对象了，不是只写进返回值
+        actor = next(a for a in sub.get_all_level_actors() if a.get_actor_label() == "Floor")
+        assert actor.get_editor_property("light_component").get_editor_property("intensity") == 8.5
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_actor_props_raises_when_every_path_fails():
+    """全部失败必须报错，不能返回一个 applied 为空的「成功」。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "set_actor_props",
+                       {"actor_label": "Floor", "properties": {"nope.deep.path": 1}})
+        assert payload["ok"] is False
+        assert "nope.deep.path" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_save_level_reports_which_call_succeeded():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "save_level", {})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["saved_current"] is True
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_save_level_falls_back_then_fails_with_actionable_message():
+    """两个保存 API 都返回 False 时，要告诉用户「关卡从没保存过」而不是干巴巴一句失败。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    level_sub = fake_unreal._LevelEditorSubsystem()
+    level_sub.saved_current_level = False
+    level_sub.saved_all_dirty = False
+    fake_unreal.install(level_subsystem=level_sub)
+    try:
+        payload = _run(backend, "save_level", {})
+        assert payload["ok"] is False
+        assert "另存为" in payload["error"], "错误信息要给出可执行的下一步"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_focus_viewport_moves_camera_and_returns_previous_state():
+    """挪视口是有副作用的操作，必须把原位置回传，否则用户没法恢复。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    level_sub = module.get_editor_subsystem(module.LevelEditorSubsystem)
+    before = level_sub.get_level_viewport_camera_info("KEY")
+    try:
+        payload = _run(backend, "focus_viewport", {"actor_label": "Floor", "distance": 300.0})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["target"] == "Floor"
+        assert result["previous_location"] == [round(before[0].x, 2),
+                                               round(before[0].y, 2),
+                                               round(before[0].z, 2)]
+        assert level_sub.invalidated >= 1, "挪完相机必须让视口重绘，否则画面不刷新"
+        after = level_sub.get_level_viewport_camera_info("KEY")
+        assert [round(after[0].x, 2), round(after[0].y, 2), round(after[0].z, 2)] \
+            == result["camera_location"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_focus_viewport_on_whole_level_uses_scene_bounds():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "focus_viewport", {})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["target"] == "(整个关卡)"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_find_assets_reports_class_so_the_model_can_tell_them_apart():
+    """旧版只返回路径字符串，模型分不清材质和贴图。现在每条都带 class，另有汇总。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "find_assets", {"path": "/Game"})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["total_matched"] == 3
+        classes = {a["class"] for a in result["assets"]}
+        assert classes == {"StaticMesh", "Material", "Texture2D"}
+        assert result["class_summary"]["StaticMesh"] == 1
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_find_assets_filters_by_class_name():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "find_assets", {"path": "/Game", "class_name": "Material"})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["total_matched"] == 1
+        assert payload["result"]["assets"][0]["class"] == "Material"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_find_assets_reports_true_total_even_when_limit_truncates():
+    """被 limit 截断时 total_matched 必须是真实匹配数。
+
+    实机踩过：原来在 append 之后就 break，于是 total_matched 变成「给了你几条」，
+    而 class_summary 也退化成「前 N 条的类型分布」。模型会据此以为整个目录就这些资产。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "find_assets", {"path": "/Game", "limit": 1})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["total_matched"] == 3, "total_matched 应该是真实匹配数，不是返回条数"
+        assert result["returned"] == 1
+        assert result["truncated"] is True
+        assert result["class_summary"]["StaticMesh"] == 1
+        assert len(result["assets"]) == 1
+        assert "截断" in result["note"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_restore_viewport_puts_the_camera_back_exactly():
+    """focus_viewport 挪完相机后，必须能用 previous_* 精确还原。
+
+    实机踩过：拿「不带 label 的 focus_viewport」当还原用，结果它会重新框一遍
+    整个场景包围盒，相机直接飞到 -12600 的荒野上。所以补了这个精确还原入口。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    level_sub = module.get_editor_subsystem(module.LevelEditorSubsystem)
+    original = level_sub.get_level_viewport_camera_info("KEY")
+    original_loc = [original[0].x, original[0].y, original[0].z]
+    original_rot = [original[1].roll, original[1].pitch, original[1].yaw]
+    try:
+        moved = _run(backend, "focus_viewport", {"actor_label": "Floor", "distance": 300.0})
+        assert moved["ok"] is True, moved.get("error")
+        now = level_sub.get_level_viewport_camera_info("KEY")
+        assert [now[0].x, now[0].y, now[0].z] != original_loc, "相机没被挪动，测试没意义"
+
+        payload = _run(backend, "restore_viewport",
+                       {"location": moved["result"]["previous_location"],
+                        "rotation": moved["result"]["previous_rotation"]})
+        assert payload["ok"] is True, payload.get("error")
+        back = level_sub.get_level_viewport_camera_info("KEY")
+        assert [round(v, 2) for v in (back[0].x, back[0].y, back[0].z)] == original_loc
+        assert [round(v, 2) for v in (back[1].roll, back[1].pitch, back[1].yaw)] == original_rot
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_focus_viewport_ignores_world_spanning_background_actors():
+    """包围盒必须剔掉地形这类跨世界对象。
+
+    实机踩过：AiNpcGame 关卡里 Landscape 在 -100800~75600，把它算进包围盒后
+    中心点落到 12 万单位外，视口一挪过去画面全是荒野，什么都看不见。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    actor_sub = fake_unreal._ActorSubsystem()
+    landscape = fake_unreal._Actor("Landscape", "Landscape")
+    landscape.set_actor_location(fake_unreal.Vector(-100800.0, -100800.0, 100.0))
+    actor_sub.actors.append(landscape)
+    fake_unreal.install(actor_subsystem=actor_sub)
+    try:
+        payload = _run(backend, "focus_viewport", {"distance": 600.0})
+        assert payload["ok"] is True, payload.get("error")
+        loc = payload["result"]["camera_location"]
+        # Floor 在原点、Sun 在 z=1000，剔掉 Landscape 后中心应在原点附近，
+        # 相机落在几百单位内；如果 Landscape 被算进去，x/y 会是负十几万。
+        assert abs(loc[0]) < 2000 and abs(loc[1]) < 2000, \
+            f"包围盒被 Landscape 拉走了，相机落在 {loc}"
+    finally:
+        fake_unreal.uninstall()

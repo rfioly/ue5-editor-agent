@@ -20,9 +20,34 @@ class Vector:
         self.x, self.y, self.z = float(x), float(y), float(z)
 
 
+class LinearColor:
+    def __init__(self, r=0.0, g=0.0, b=0.0, a=1.0):
+        self.r, self.g, self.b, self.a = float(r), float(g), float(b), float(a)
+
+
 class Rotator:
     def __init__(self, roll=0.0, pitch=0.0, yaw=0.0):
         self.roll, self.pitch, self.yaw = float(roll), float(pitch), float(yaw)
+
+
+class _PropBag:
+    """按名字存属性的小容器，模拟「组件」这一层。
+
+    真引擎里属性大多不在 Actor 身上而在组件上（光源强度在 light_component 上），
+    点路径下钻就是靠这里撑起来的。没有它，get_actor_props / set_actor_props
+    两个模板的第二段路径根本走不到。
+    """
+
+    def __init__(self, values=None):
+        self._values = dict(values or {})
+
+    def get_editor_property(self, name, default=None):
+        if name not in self._values:
+            raise Exception(f"Failed to find property '{name}'")
+        return self._values[name]
+
+    def set_editor_property(self, name, value):
+        self._values[name] = value
 
 
 class _Actor:
@@ -32,7 +57,7 @@ class _Actor:
         self._label = label
         self._cls = cls
         self._loc = Vector()
-        self._props = {}
+        self._props = {"light_component": _PropBag({"intensity": 6.0, "cast_shadows": True})}
 
     def get_actor_label(self):
         return self._label
@@ -57,7 +82,11 @@ class _Actor:
 
     # UObject 的反射式属性访问。截图模板要靠这两个把组件和贴图塞进 Actor。
     def get_editor_property(self, name, default=None):
-        return self._props.get(name, default)
+        if name not in self._props:
+            if default is not None:
+                return default
+            raise Exception(f"Failed to find property '{name}' for attribute '{name}' on '{self._cls}'")
+        return self._props[name]
 
     def set_editor_property(self, name, value):
         self._props[name] = value
@@ -105,6 +134,58 @@ class _MathLibrary:
     @staticmethod
     def find_look_at_rotation(from_vec, to_vec):
         return Rotator()
+
+
+class _MathHelper:
+    @staticmethod
+    def find_look_at_rotation(from_vec, to_vec):
+        return Rotator()
+
+
+class _LevelEditorSubsystem:
+    """视口相机 API 的假实现。
+
+    注意真引擎里 get_level_viewport_camera_info **必须传 viewport_config_key**，
+    不传会 TypeError。这里签名带上参数就是为了让漏传的模板在离线测试里也炸掉，
+    而不是等上线才发现。
+    """
+
+    def __init__(self):
+        self.camera = (Vector(-200.0, 0.0, 92.0), Rotator(0.0, 0.0, 180.0))
+        self.fov = 90.0
+        self.saved_current_level = True
+        self.saved_all_dirty = None
+        self.invalidated = 0
+
+    def get_active_viewport_config_key(self):
+        return "FourPanes2x2.Viewport 1.Viewport1"
+
+    def get_level_viewport_camera_info(self, viewport_config_key):
+        if not viewport_config_key:
+            raise TypeError("missing required argument 'viewport_config_key'")
+        return self.camera
+
+    def set_level_viewport_camera_info(self, location, rotation, viewport_config_key):
+        if not viewport_config_key:
+            raise TypeError("missing required argument 'viewport_config_key'")
+        self.camera = (location, rotation)
+        return True
+
+    def get_level_viewport_fov(self, viewport_config_key):
+        return self.fov
+
+    def set_level_viewport_fov(self, fov, viewport_config_key):
+        self.fov = fov
+        return True
+
+    def editor_invalidate_viewports(self):
+        self.invalidated += 1
+
+    def save_current_level(self):
+        return self.saved_current_level
+
+    def save_all_dirty_levels(self):
+        return self.saved_all_dirty
 
 
 class SceneCaptureSource:
@@ -158,7 +239,12 @@ class _ActorSubsystem:
     actors = [_Actor("Floor", "StaticMeshActor"), _Actor("Sun", "DirectionalLight")]
 
     def __init__(self):
-        self.actors = list(type(self).actors)
+        # 必须 deepcopy：类属性里的 Actor 实例是共享的，浅拷贝只复制了列表，
+        # 里面还是同一批对象。而改名/改属性是就地修改对象 —— 浅拷贝会让一个测试
+        # 把 Floor 改名成「地板」，后面所有测试都找不到 Floor 了（实际踩过）。
+        import copy
+
+        self.actors = copy.deepcopy(type(self).actors)
 
     def get_all_level_actors(self):
         return list(self.actors)
@@ -178,6 +264,20 @@ class _ActorSubsystem:
             self.actors.remove(actor)
             return True
         return False
+
+    def duplicate_actor(self, actor, to_world=None, offset=None):
+        import copy
+
+        dup = copy.deepcopy(actor)
+        if offset is not None:
+            dup._loc = Vector(actor._loc.x + offset.x,
+                              actor._loc.y + offset.y,
+                              actor._loc.z + offset.z)
+        # 引擎的自动编号行为：同名会加后缀，这里简化成直接追加计数，够测试用
+        _Actor._counter += 1
+        dup._label = f"{actor._label}{_Actor._counter}"
+        self.actors.append(dup)
+        return dup
 
 
 def make_duplicate_label_sub():
@@ -270,24 +370,64 @@ class _ScopedEditorTransaction:
         return False
 
 
-def install(actor_subsystem=None, editor_subsystem=None) -> types.ModuleType:
+class _AssetData:
+    """AssetRegistry 返回的单条记录。模板读的是 package_name 和 asset_class_path。"""
+
+    def __init__(self, path, cls):
+        self.package_name = path
+        self.asset_class_path = types.SimpleNamespace(asset_name=cls)
+        self.asset_class = cls
+
+
+class _AssetRegistry:
+    def __init__(self, entries):
+        self._entries = entries
+
+    def get_assets_by_path(self, path, recursive=True):
+        return [e for e in self._entries if str(e.package_name).startswith(path)]
+
+    def get_assets_by_class(self, top_level_path, search_sub_classes=True):
+        return list(self._entries)
+
+
+class _AssetRegistryHelpers:
+    entries = [
+        _AssetData("/Game/Props/SM_Chair", "StaticMesh"),
+        _AssetData("/Game/Mats/M_Rock", "Material"),
+        _AssetData("/Game/Tex/T_Grid", "Texture2D"),
+    ]
+
+    @staticmethod
+    def get_asset_registry():
+        import types as _types
+
+        return _AssetRegistry(list(_AssetRegistryHelpers.entries))
+
+
+def install(actor_subsystem=None, editor_subsystem=None,
+           level_subsystem=None) -> types.ModuleType:
     """把假 unreal 装进 sys.modules，返回模块对象。
 
     actor_subsystem:  可选，替换默认的关卡子系统（测歧义等场景时用）。
     editor_subsystem: 可选，替换默认的编辑器子系统（测视口相机拿不到时的兜底）。
+    level_subsystem:  可选，替换默认的关卡编辑器子系统（测保存/视口失败路径）。
     """
     module = types.ModuleType("unreal")
     module.Object = Object
     module.Vector = Vector
     module.Rotator = Rotator
+    module.LinearColor = LinearColor
     module.EditorActorSubsystem = type("EditorActorSubsystem", (), {})
     module.UnrealEditorSubsystem = type("UnrealEditorSubsystem", (), {})
+    module.LevelEditorSubsystem = type("LevelEditorSubsystem", (), {})
     module.ScopedEditorTransaction = _ScopedEditorTransaction
     module.Paths = _Paths
     module.SystemLibrary = _SystemLibrary
     module.EditorAssetLibrary = _EditorAssetLibrary
+    module.AssetRegistryHelpers = _AssetRegistryHelpers
     module.ToolsetRegistry = _ToolsetRegistry
     module.MathLibrary = _MathLibrary
+    module.MathHelper = _MathHelper
     module.RenderingLibrary = _RenderingLibrary
     module.SceneCaptureSource = SceneCaptureSource
     module.TextureRenderTargetFormat = TextureRenderTargetFormat
@@ -299,6 +439,7 @@ def install(actor_subsystem=None, editor_subsystem=None) -> types.ModuleType:
     _subsystems = {
         module.EditorActorSubsystem: actor_subsystem or _ActorSubsystem(),
         module.UnrealEditorSubsystem: editor_subsystem or _UnrealEditorSubsystem(),
+        module.LevelEditorSubsystem: level_subsystem or _LevelEditorSubsystem(),
     }
     module.get_editor_subsystem = lambda cls: _subsystems.get(cls)
     module.load_class = lambda outer, path: None

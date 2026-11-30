@@ -120,6 +120,7 @@ def _tool_find_assets(
     backend: Backend,
     path: str = "/Game",
     name_contains: str = "",
+    class_name: str = "",
     limit: int = 50,
 ) -> dict:
     limit = max(1, min(int(limit), 200))
@@ -127,6 +128,7 @@ def _tool_find_assets(
         "find_assets",
         path=path or "/Game",
         name_contains=name_contains or "",
+        class_name=(class_name or "").strip(),
         limit=limit,
     )
 
@@ -186,6 +188,115 @@ def _tool_screenshot(
         output_dir=str(output_dir or ""),
         file_name=str(file_name or "ue5_agent_viewport.png"),
         fov=float(fov),
+    )
+
+
+# ---- 删除 / 复制 / 改名：Actor 的生命周期操作 ----
+
+def _tool_delete_actors(
+    backend: Backend,
+    labels: list,
+    dry_run: bool = True,
+) -> dict:
+    if not labels or not isinstance(labels, (list, tuple)):
+        raise ValueError("labels 必须是非空数组，例如 [\"LampA\", \"LampB\"]。"
+                         "请先用 list_actors 确认准确的 Actor 名称。")
+    cleaned = [str(v).strip() for v in labels if str(v).strip()]
+    if not cleaned:
+        raise ValueError("labels 里的名称都是空的。请先用 list_actors 确认准确的 Actor 名称。")
+    return backend.call("delete_actors", labels=cleaned, dry_run=bool(dry_run))
+
+
+def _tool_duplicate_actor(
+    backend: Backend,
+    actor_label: str,
+    new_label: str = "",
+    offset: list | None = None,
+) -> dict:
+    if not actor_label or not str(actor_label).strip():
+        raise ValueError("actor_label 不能为空。请先用 list_actors 查出准确的 Actor 名称。")
+    values = [float(v) for v in (offset or [0.0, 0.0, 0.0])]
+    if len(values) != 3:
+        raise ValueError("offset 必须是 3 个数字，例如 [200, 0, 0]。")
+    return backend.call(
+        "duplicate_actor",
+        actor_label=str(actor_label).strip(),
+        new_label=str(new_label or "").strip(),
+        offset=values,
+    )
+
+
+def _tool_rename_actor(backend: Backend, actor_label: str, new_label: str) -> dict:
+    if not actor_label or not str(actor_label).strip():
+        raise ValueError("actor_label 不能为空。请先用 list_actors 查出准确的 Actor 名称。")
+    if not new_label or not str(new_label).strip():
+        raise ValueError("new_label 不能为空。要给 Actor 起一个新名字。")
+    return backend.call(
+        "rename_actor",
+        actor_label=str(actor_label).strip(),
+        new_label=str(new_label).strip(),
+    )
+
+
+# ---- 属性读写：先看清再改 ----
+
+def _tool_get_actor_props(backend: Backend, actor_label: str, paths: list) -> dict:
+    if not actor_label or not str(actor_label).strip():
+        raise ValueError("actor_label 不能为空。请先用 list_actors 查出准确的 Actor 名称。")
+    if not paths or not isinstance(paths, (list, tuple)):
+        raise ValueError(
+            "paths 必须是非空数组，元素是属性路径字符串，例如 [\"light_component.intensity\"]。"
+            "支持点路径逐层下钻：Actor 本身没有 intensity，强度挂在它的 light_component 上。")
+    cleaned = [str(v).strip() for v in paths if str(v).strip()]
+    if not cleaned:
+        raise ValueError("paths 里的路径都是空的。请给出至少一个属性路径。")
+    return backend.call("get_actor_props", actor_label=str(actor_label).strip(), paths=cleaned)
+
+
+def _tool_set_actor_props(backend: Backend, actor_label: str, properties: dict) -> dict:
+    if not actor_label or not str(actor_label).strip():
+        raise ValueError("actor_label 不能为空。请先用 list_actors 查出准确的 Actor 名称。")
+    if not properties or not isinstance(properties, dict):
+        raise ValueError(
+            "properties 必须是非空对象，键是属性路径，值是新值，"
+            "例如 {\"light_component.intensity\": 8.0}。")
+    return backend.call(
+        "set_actor_props",
+        actor_label=str(actor_label).strip(),
+        properties=dict(properties),
+    )
+
+
+def _tool_save_level(backend: Backend) -> dict:
+    return backend.call("save_level")
+
+
+def _tool_focus_viewport(backend: Backend, actor_label: str = "", distance: float = 600.0) -> dict:
+    distance = float(distance)
+    if distance <= 0:
+        raise ValueError("distance 必须大于 0，常用 600（约 6 米）。")
+    if distance > 200000:
+        raise ValueError("distance 太大了（超过 2 公里），会拍到一个看不见细节的远景。")
+    return backend.call(
+        "focus_viewport",
+        actor_label=str(actor_label or "").strip(),
+        distance=distance,
+    )
+
+
+def _tool_restore_viewport(backend: Backend, location: list, rotation: list) -> dict:
+    def _triple(value, name: str) -> list:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ValueError(f"{name} 必须是 3 个数字的数组，例如 [0, 0, 100]。")
+        try:
+            return [float(v) for v in value]
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} 里必须都是数字，收到 {value!r}。")
+
+    return backend.call(
+        "restore_viewport",
+        location=_triple(location, "location"),
+        rotation=_triple(rotation, "rotation"),
     )
 
 
@@ -305,10 +416,175 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
             run=bind(_tool_screenshot),
         ),
         Tool(
+            name="get_actor_props",
+            description=(
+                "读取一个 Actor 的任意属性，支持用点号逐层下钻到子组件。"
+                "当用户说『这盏灯多亮』『这个模型的缩放是多少』『把它改成…之前先看看现在是什么』时用它。"
+                "关键：属性大多不在 Actor 自己身上，而在它的组件上——比如光源强度的真实路径是 "
+                "light_component.intensity，直接问 Actor 要 intensity 会报错。"
+                "拿不准路径就先用浅的路径（如 light_component）看一层，再往下钻。"
+                "返回值里的 errors 会逐条列出哪条路径读失败了，比整体报错有用得多。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "actor_label": {"type": "string", "description": "Actor 名称，须与 list_actors 返回的 label 完全一致。"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "属性路径数组，支持点号下钻，如 [\"light_component.intensity\", \"tags\"]。一次可传多条，减少往返。",
+                    },
+                },
+                "required": ["actor_label", "paths"],
+            },
+            run=bind(_tool_get_actor_props),
+        ),
+        Tool(
+            name="set_actor_props",
+            description=(
+                "写入一个 Actor 的属性，键同样支持点号下钻（如 light_component.intensity）。"
+                "和 set_actor_transform 的分工：那个管位置/旋转/缩放，这个管除此之外的一切属性"
+                "（亮度、颜色、阴影开关、组件参数等）。"
+                "值支持布尔/数字/字符串，以及 3 元素数组（自动转 Vector）或 4 元素数组（自动转 LinearColor）。"
+                "返回值里的 applied 是写完『回读』到的真实值——UE 有大量 setter 会静默忽略非法输入，"
+                "所以不要以为传进去就一定生效，要看回读。"
+                "不确定属性路径时，先用 get_actor_props 探一层再改。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "actor_label": {"type": "string", "description": "Actor 名称，须与 list_actors 返回的 label 完全一致。"},
+                    "properties": {
+                        "type": "object",
+                        "description": "属性路径到新值的映射，如 {\"light_component.intensity\": 8.0}。可一次改多条。",
+                    },
+                },
+                "required": ["actor_label", "properties"],
+            },
+            run=bind(_tool_set_actor_props),
+        ),
+        Tool(
+            name="duplicate_actor",
+            description=(
+                "复制一个已存在的 Actor，可同时指定新名字和位置偏移。"
+                "当用户说『再放一个一样的』『复制三份排成一排』时用它，比 spawn_actor 重新配一遍可靠。"
+                "offset 是相对原 Actor 的位移（不是绝对坐标）：想往右排 200 厘米就传 [200, 0, 0]。"
+                "新名字省略时引擎会自动编号（如 Lamp2），但建议显式命名，否则后面很难引用。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "actor_label": {"type": "string", "description": "要复制的源 Actor 名称，须与 list_actors 一致。"},
+                    "new_label": {"type": "string", "description": "副本的新名字。省略则由引擎自动编号。必须与现存的任何 Actor 不重名。"},
+                    "offset": {**_VEC3, "description": "相对源 Actor 的位移，单位厘米。省略则原地复制（会重叠在一起）。"},
+                },
+                "required": ["actor_label"],
+            },
+            run=bind(_tool_duplicate_actor),
+        ),
+        Tool(
+            name="rename_actor",
+            description=(
+                "给 Actor 改名（改的是 World Outliner 里显示的名字，不是资产名）。"
+                "改名会立刻反映到 list_actors 的返回里，后续调用都要用新名字。"
+                "新名字不能和关卡里已有的 Actor 重名，否则会拒绝执行——"
+                "因为重名之后所有按名字操作的工具都无法确定该动哪一个。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "actor_label": {"type": "string", "description": "当前的 Actor 名称，须与 list_actors 一致。"},
+                    "new_label": {"type": "string", "description": "新名字，必须唯一。"},
+                },
+                "required": ["actor_label", "new_label"],
+            },
+            run=bind(_tool_rename_actor),
+        ),
+        Tool(
+            name="delete_actors",
+            description=(
+                "删除关卡里的 Actor。**默认只预演，不真删**：第一次调用只返回『将会删掉哪些』，"
+                "确认无误后再传 dry_run=false 才真正执行。这是刻意的两道门槛，"
+                "因为远程执行删掉的 Actor 不进 undo 栈，删错了没法 Ctrl+Z 找回。"
+                "一次可以删多个（传名字数组）。会先把所有名字都核对一遍，"
+                "只要有一个找不到就整体拒绝，不会删一半留一半。"
+                "删除资产文件（.uasset）请用 run_python 调 EditorAssetSubsystem，这个工具只管关卡里的 Actor。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要删除的 Actor 名称数组，须与 list_actors 返回的 label 完全一致。",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "true（默认）= 只预演并返回将删除的清单；false = 真正执行删除。",
+                    },
+                },
+                "required": ["labels"],
+            },
+            run=bind(_tool_delete_actors),
+        ),
+        Tool(
+            name="focus_viewport",
+            description=(
+                "把编辑器视口相机移到某个 Actor 上对着它看。"
+                "典型用法是 screenshot 之前先调用它：截图只截『当前视口看到的东西』，"
+                "不先把视口挪过去，截到的可能是一片空地。"
+                "省略 actor_label 则对准整个场景的包围盒中心（会自动剔掉地形、天空、雾这类"
+                "占满整个世界的背景 Actor，否则中心点会落到十几万单位外的荒野上）。"
+                "这是有副作用的操作——它会改变用户正在看的画面。"
+                "所以只在真的需要看某个具体对象时才用，不要为了『保险』而每次截图前都调。"
+                "返回值里带 previous_location / previous_rotation，"
+                "要还原就原样传给 restore_viewport，不要用不带 label 的 focus_viewport 去『还原』。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "actor_label": {"type": "string", "description": "对准哪个 Actor，须与 list_actors 一致。省略则对准整个场景中心。"},
+                    "distance": {"type": "number", "description": "相机离目标的距离（厘米），默认 600。小物体用 200–500，大场景用 2000 以上。"},
+                },
+            },
+            run=bind(_tool_focus_viewport),
+        ),
+        Tool(
+            name="restore_viewport",
+            description=(
+                "把编辑器视口相机精确设回某个坐标。用来撤销 focus_viewport 的副作用："
+                "把 focus_viewport 返回的 previous_location / previous_rotation 原样传进来即可。"
+                "不要用 focus_viewport 去『还原』——那会重新算一遍场景包围盒，落在哪算哪。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "location": {"type": "array", "items": {"type": "number"}, "description": "相机位置 [x, y, z]，单位厘米。"},
+                    "rotation": {"type": "array", "items": {"type": "number"}, "description": "相机旋转 [roll, pitch, yaw]，单位度。"},
+                },
+                "required": ["location", "rotation"],
+            },
+            run=bind(_tool_restore_viewport),
+        ),
+        Tool(
+            name="save_level",
+            description=(
+                "把当前关卡存盘。**不会自动保存**，需要显式调用。"
+                "为什么不自动保存：agent 每改一步就落盘，一旦某步改错就再也没有回退余地了，"
+                "而编辑器内的撤销栈在远程执行里并不可靠。所以什么时候保存由你判断——"
+                "通常是一批改动都做完、并且用 screenshot 确认过效果之后再存。"
+                "如果关卡从来没保存过（没有磁盘路径），这个工具会失败并提示需要先手动另存为一次。"
+            ),
+            parameters={"type": "object", "properties": {}},
+            run=bind(_tool_save_level),
+        ),
+        Tool(
             name="find_assets",
             description=(
-                "在项目内容浏览器（Content Browser）里搜索资产文件，返回资产路径。"
+                "在项目内容浏览器（Content Browser）里搜索资产文件，返回资产路径**和资产类型**。"
                 "当用户说『找个模型/材质/蓝图』『项目里有没有 xx 资源』时用这个。"
+                "每条结果都带 class 字段（StaticMesh / Material / Texture2D / Blueprint…），"
+                "所以能分清哪个是模型哪个是贴图——找静态网格请传 class_name='StaticMesh'。"
                 "返回的是资产路径（如 /Game/Props/SM_Chair.SM_Chair），不是关卡里的 Actor；"
                 "要操作关卡里的对象请用 list_actors。"
             ),
@@ -317,6 +593,10 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 "properties": {
                     "path": {"type": "string", "description": "搜索起始目录，默认 /Game（项目自身内容）。引擎自带内容在 /Engine。"},
                     "name_contains": {"type": "string", "description": "按资产名做包含匹配，如 'Chair'。留空返回目录下全部。"},
+                    "class_name": {
+                        "type": "string",
+                        "description": "按资产类名做包含匹配，如 'StaticMesh' / 'Material' / 'Texture' / 'Blueprint'。留空不限类型。",
+                    },
                     "limit": {"type": "integer", "description": "最多返回多少条，默认 50，上限 200。"},
                 },
             },

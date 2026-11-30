@@ -53,6 +53,45 @@ def _default_level() -> list[dict]:
     ]
 
 
+# 这些类在真关卡里会横跨整个世界（Landscape 常常是 -10 万 ~ 7 万），
+# 算包围盒时必须剔掉，否则中心点会落在十几万单位外的荒野上。
+_BACKGROUND_CLASSES = ("landscape", "skyatmosphere", "exponentialheightfog",
+                       "worldpartitionminimap", "skylight")
+
+
+def _is_background_class(class_name: str) -> bool:
+    lowered = (class_name or "").lower()
+    return any(token in lowered for token in _BACKGROUND_CLASSES)
+
+
+def _default_props() -> dict[str, dict]:
+    """每个 label 一份嵌套属性树，模拟 Actor -> 组件 -> 属性 的点路径下钻。
+
+    单独存一张表而不是塞进 level 里，是因为 level 的每条记录会原样进
+    list_actors 的返回，属性混进去会让那个工具的输出变胖、也看不出重点。
+    """
+    return {
+        "Floor": {"tags": [], "mobility": "Static", "light_component": {}},
+        "DirectionalLight": {
+            "tags": [],
+            "mobility": "Movable",
+            "light_component": {"intensity": 6.0, "attenuation_radius": 0.0, "cast_shadows": True},
+        },
+        "SkyAtmosphere": {"tags": [], "mobility": "Static", "light_component": {}},
+    }
+
+
+def _default_assets() -> list[dict]:
+    """假资产表：带 class，因为 find_assets 的卖点就是让模型分得清类型。"""
+    return [
+        {"path": "/Game/StarterContent/Props/SM_Chair.SM_Chair", "class": "StaticMesh"},
+        {"path": "/Game/StarterContent/Props/SM_TableRound.SM_TableRound", "class": "StaticMesh"},
+        {"path": "/Game/StarterContent/Materials/M_Rock.M_Rock", "class": "Material"},
+        {"path": "/Game/StarterContent/Blueprints/BP_Light.BP_Light", "class": "Blueprint"},
+        {"path": "/Game/Textures/T_Grid.T_Grid", "class": "Texture2D"},
+    ]
+
+
 class MockBackend(Backend):
     """假引擎。可以注入故障来测试 agent 的容错路径。"""
 
@@ -61,18 +100,33 @@ class MockBackend(Backend):
     def __init__(self, level: list[dict] | None = None, fail_ops: set[str] | None = None):
         self.level: list[dict] = copy.deepcopy(level or _default_level())
         self.fail_ops = fail_ops or set()
-        self.assets = [
-            "/Game/StarterContent/Props/SM_Chair.SM_Chair",
-            "/Game/StarterContent/Props/SM_TableRound.SM_TableRound",
-            "/Game/StarterContent/Materials/M_Rock.M_Rock",
-            "/Game/StarterContent/Blueprints/BP_Light.BP_Light",
-        ]
+        self.assets: list[dict] = _default_assets()
+        self.props: dict[str, dict] = _default_props()
         self.spawn_count = 0
+        self.saved_count = 0
+        self.viewport_camera: tuple[list[float], list[float]] = (
+            [-200.0, 0.0, 92.0], [0.0, 0.0, 180.0])
         self.call_log: list[tuple[str, dict]] = []
 
     # ---- 供测试断言用 ----
     def actor_labels(self) -> list[str]:
         return [a["label"] for a in self.level]
+
+    def _find(self, actor_label: str) -> dict:
+        """按 label 找唯一 Actor，找不到 / 撞名都抛错。
+
+        撞名这条不是洁癖：UE 允许两个 Actor 同名（set_actor_label 不去重），
+        真实后端会直接拒绝操作，mock 必须复现同样的行为，否则测试里过得去的
+        代码上线就会静默改错对象。
+        """
+        hits = [a for a in self.level if a["label"] == actor_label]
+        if not hits:
+            raise BackendError(
+                f"[mock] 找不到名为 '{actor_label}' 的 Actor，请先用 list_actors 确认名称")
+        if len(hits) > 1:
+            raise BackendError(
+                f"[mock] 有 {len(hits)} 个 Actor 都叫 '{actor_label}'，无法确定操作哪一个")
+        return hits[0]
 
     def call(self, op: str, **kwargs: Any) -> dict:
         self.call_log.append((op, kwargs))
@@ -140,16 +194,193 @@ class MockBackend(Backend):
             target["location"] = [float(v) for v in location]
         return {"updated": target, "rotation": rotation, "scale": scale}
 
-    def _op_find_assets(self, path: str = "/Game", name_contains: str = "", limit: int = 50) -> dict:
-        found = [a for a in self.assets if a.startswith(path)]
+    def _op_find_assets(self, path: str = "/Game", name_contains: str = "",
+                        class_name: str = "", limit: int = 50) -> dict:
+        found = [a for a in self.assets if a["path"].startswith(path)]
         if name_contains:
-            found = [a for a in found if name_contains.lower() in a.lower()]
-        return {"total_matched": len(found), "assets": found[:limit]}
+            found = [a for a in found if name_contains.lower() in a["path"].lower()]
+        if class_name:
+            found = [a for a in found if class_name.lower() in a["class"].lower()]
+        total = len(found)
+        summary: dict[str, int] = {}
+        for item in found:
+            summary[item["class"]] = summary.get(item["class"], 0) + 1
+        return {
+            "total_matched": total,
+            "returned": len(found[:limit]),
+            "truncated": total > limit,
+            "assets": found[:limit],
+            "class_summary": dict(sorted(summary.items(), key=lambda kv: -kv[1])),
+            "note": "[mock] 假资产表，不是真的项目内容",
+        }
 
     def _op_run_python(self, code: str) -> dict:
         # mock 里不真执行代码，只回显，避免测试期间产生副作用
         return {"stdout": "", "result": None,
                 "note": f"[mock] 收到 {len(code)} 字符代码，未执行"}
+
+    # ---- 删除 / 复制 / 改名 ----
+    def _op_delete_actors(self, labels: list[str] | None = None, dry_run: bool = True) -> dict:
+        labels = [str(v) for v in (labels or [])]
+        if not labels:
+            raise BackendError("[mock] labels 不能为空")
+        targets = [self._find(lb) for lb in labels]
+        plan = [{"label": a["label"], "class": a["class"], "location": a["location"]} for a in targets]
+        before = len(self.level)
+        if dry_run:
+            return {"dry_run": True, "would_delete": plan, "count": len(plan),
+                    "actor_count_before": before, "actor_count_after": before,
+                    "note": "[mock] 预演，什么都没删"}
+        for actor in targets:
+            self.level.remove(actor)
+            self.props.pop(actor["label"], None)
+        return {"dry_run": False, "deleted": plan, "count": len(plan),
+                "actor_count_before": before, "actor_count_after": len(self.level),
+                "note": "[mock] 已删除"}
+
+    def _op_duplicate_actor(self, actor_label: str, new_label: str = "",
+                            offset: list[float] | None = None) -> dict:
+        src = self._find(actor_label)
+        delta = [float(v) for v in (offset or [0.0, 0.0, 0.0])]
+        if len(delta) != 3:
+            raise BackendError("[mock] offset 必须是 3 个数字")
+        self.spawn_count += 1
+        label = new_label or f"{actor_label}{self.spawn_count}"
+        if any(a["label"] == label for a in self.level):
+            raise BackendError(f"[mock] 已经有叫 '{label}' 的 Actor 了")
+        dup = {
+            "label": label,
+            "class": src["class"],
+            "location": [src["location"][i] + delta[i] for i in range(3)],
+        }
+        self.level.append(dup)
+        self.props[label] = copy.deepcopy(self.props.get(actor_label, {}))
+        return {"source": actor_label, "duplicated": dup, "actor_count": len(self.level)}
+
+    def _op_rename_actor(self, actor_label: str, new_label: str) -> dict:
+        if not new_label:
+            raise BackendError("[mock] new_label 不能为空")
+        actor = self._find(actor_label)
+        if any(a["label"] == new_label for a in self.level):
+            raise BackendError(f"[mock] 已经有叫 '{new_label}' 的 Actor 了，改名会造成重名")
+        old = actor["label"]
+        actor["label"] = new_label
+        if old in self.props:
+            self.props[new_label] = self.props.pop(old)
+        return {"old_label": old, "new_label": actor["label"], "class": actor["class"]}
+
+    # ---- 属性读写 ----
+    def _op_get_actor_props(self, actor_label: str, paths: list[str] | None = None) -> dict:
+        actor = self._find(actor_label)
+        tree = self.props.get(actor["label"], {})
+        got: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        for path in (paths or []):
+            cursor: Any = tree
+            try:
+                for seg in str(path).split("."):
+                    if not isinstance(cursor, dict):
+                        raise KeyError(f"'{seg}' 的上一层不是对象")
+                    cursor = cursor[seg]
+                got[str(path)] = cursor
+            except Exception as exc:
+                errors[str(path)] = f"{type(exc).__name__}: {exc}"
+        return {"label": actor["label"], "class": actor["class"],
+                "properties": got, "errors": errors}
+
+    def _op_set_actor_props(self, actor_label: str, properties: dict | None = None) -> dict:
+        actor = self._find(actor_label)
+        properties = properties or {}
+        if not properties:
+            raise BackendError("[mock] properties 不能为空")
+        tree = self.props.setdefault(actor["label"], {})
+        applied: dict[str, Any] = {}
+        failed: dict[str, str] = {}
+        for path, value in properties.items():
+            segs = str(path).split(".")
+            cursor: Any = tree
+            try:
+                for seg in segs[:-1]:
+                    cursor = cursor[seg]
+                if not isinstance(cursor, dict):
+                    raise KeyError(f"'{segs[-1]}' 的上一层不是对象")
+                cursor[segs[-1]] = value
+                applied[str(path)] = cursor[segs[-1]]
+            except Exception as exc:
+                failed[str(path)] = f"{type(exc).__name__}: {exc}"
+        if failed and not applied:
+            raise BackendError(f"[mock] 所有属性都没写成功：{failed}")
+        return {"label": actor["label"], "applied": applied, "failed": failed,
+                "note": "[mock] applied 是写完回读到的值"}
+
+    # ---- 保存 ----
+    def _op_save_level(self, **_: Any) -> dict:
+        self.saved_count += 1
+        return {"saved_current": True, "saved_all_dirty": None,
+                "note": f"[mock] 假装保存了，累计 {self.saved_count} 次"}
+
+    # ---- 对准视口 ----
+    def _op_focus_viewport(self, actor_label: str = "", distance: float = 600.0) -> dict:
+        distance = float(distance)
+        if distance <= 0:
+            raise BackendError("[mock] distance 必须大于 0")
+        if actor_label:
+            actor = self._find(actor_label)
+            center, target = actor["location"], actor["label"]
+        else:
+            if not self.level:
+                raise BackendError("[mock] 关卡里没有任何 Actor，无法确定对准哪里")
+            # 剔掉地形/天空/雾这类占满整个世界的背景 Actor，理由见真实模板。
+            usable = [a for a in self.level
+                      if not _is_background_class(a.get("class", ""))] or self.level
+            xs = [a["location"][0] for a in usable]
+            ys = [a["location"][1] for a in usable]
+            zs = [a["location"][2] for a in usable]
+            center = [(min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0,
+                      (min(zs) + max(zs)) / 2.0]
+            target = "(整个关卡)"
+        previous = self.viewport_camera
+        # 和真实模板同一套构图：yaw=180 背面看过去，pitch=-25 略微俯视
+        import math
+        yaw, pitch = 180.0, -25.0
+        loc = [
+            center[0] + math.cos(math.radians(yaw)) * math.cos(math.radians(pitch)) * distance,
+            center[1] + math.sin(math.radians(yaw)) * math.cos(math.radians(pitch)) * distance,
+            center[2] + math.sin(math.radians(-pitch)) * distance,
+        ]
+        self.viewport_camera = (loc, [0.0, pitch, yaw])
+        return {
+            "target": target,
+            "camera_location": [round(v, 2) for v in loc],
+            "camera_rotation": [0.0, pitch, yaw],
+            "previous_location": [round(v, 2) for v in previous[0]],
+            "previous_rotation": [round(v, 2) for v in previous[1]],
+            "note": "[mock] 视口状态已改，可用 restore_viewport 传 previous_* 恢复",
+        }
+
+    # ---- 还原视口 ----
+    def _op_restore_viewport(self, location: list = None, rotation: list = None) -> dict:
+        def _triple(value, name):
+            if not isinstance(value, (list, tuple)) or len(value) != 3:
+                raise BackendError(f"[mock] {name} 必须是 3 个数字的数组")
+            try:
+                return [float(v) for v in value]
+            except (TypeError, ValueError):
+                raise BackendError(f"[mock] {name} 里必须都是数字，收到 {value!r}")
+
+        loc = _triple(location, "location")
+        rot = _triple(rotation, "rotation")
+        previous = self.viewport_camera
+        self.viewport_camera = (loc, rot)
+        return {
+            "camera_location": [round(v, 2) for v in loc],
+            "camera_rotation": [round(v, 2) for v in rot],
+            "previous_location": [round(v, 2) for v in previous[0]],
+            "previous_rotation": [round(v, 2) for v in previous[1]],
+            "note": "[mock] 相机已按给定坐标还原",
+        }
+
+    # ---- 截图 ----
 
     def _op_screenshot(self, width: int = 800, height: int = 450,
                        output_dir: str = "", file_name: str = "ue5_agent_viewport.png",

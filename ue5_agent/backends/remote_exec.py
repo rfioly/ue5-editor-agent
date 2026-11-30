@@ -229,6 +229,417 @@ _result = {"ok": True, "result": {
 }}
 """
 
+# 下面这几个模板共用同一种开头：按 label 找唯一 Actor，判重后拒绝。
+# 重复 label 在 UE 里是合法的（set_actor_label 不会去重），每个模板都必须自己判重，
+# 否则就会静默改到第一个匹配上——最难查的那类 bug。所以这里刻意重复而不是抽公共函数：
+# 模板是发给编辑器执行的独立源码，抽出去反而要靠 render 二次拼装，更容易出错。
+
+# ---- 删除 ----
+# 默认 dry_run，只报告"会删掉什么"；真正执行要显式传 dry_run=False。
+# 删 Actor 是不可撤销的（UE 的 undo 栈在 Remote Execution 里不保证生效），
+# 所以这一步刻意多一道门槛。
+TPL_DELETE_ACTORS = """
+import unreal
+_labels = $labels
+_dry = $dry_run
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_by_label = {}
+for _a in _subsys.get_all_level_actors():
+    try:
+        _by_label.setdefault(_a.get_actor_label(), []).append(_a)
+    except Exception:
+        continue
+_targets = []
+_missing = []
+for _lb in _labels:
+    _hit = _by_label.get(_lb) or []
+    if not _hit:
+        _missing.append(_lb)
+        continue
+    _targets.extend(_hit)
+if _missing:
+    raise ValueError(
+        "以下 Actor 在当前关卡里找不到：%s。请先用 list_actors 确认准确名称（大小写敏感）。"
+        % ", ".join(_missing))
+_plan = []
+for _a in _targets:
+    _p = _a.get_actor_location()
+    _plan.append({
+        "label": _a.get_actor_label(),
+        "class": _a.get_class().get_name(),
+        "location": [round(_p.x, 3), round(_p.y, 3), round(_p.z, 3)],
+    })
+_before = len(_subsys.get_all_level_actors())
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True,
+        "would_delete": _plan,
+        "count": len(_plan),
+        "actor_count_before": _before,
+        "actor_count_after": _before,
+        "note": "这是预演，什么都没删。确认无误后传 dry_run=False 再调一次才真正执行。",
+    }}
+else:
+    with unreal.ScopedEditorTransaction("UE5 Agent: 删除 %d 个 Actor" % len(_plan)):
+        for _a in _targets:
+            _subsys.destroy_actor(_a)
+    _after = len(_subsys.get_all_level_actors())
+    _result = {"ok": True, "result": {
+        "dry_run": False,
+        "deleted": _plan,
+        "count": len(_plan),
+        "actor_count_before": _before,
+        "actor_count_after": _after,
+        "note": "已删除。这个操作不进 undo 栈，删了就回不来了。",
+    }}
+"""
+
+# ---- 复制 ----
+TPL_DUPLICATE_ACTOR = """
+import unreal
+_label = $actor_label
+_new_label = $new_label
+_offset = $offset
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_matches = []
+for _a in _subsys.get_all_level_actors():
+    try:
+        if _a.get_actor_label() == _label:
+            _matches.append(_a)
+    except Exception:
+        continue
+if not _matches:
+    raise ValueError("当前关卡找不到名为 '%s' 的 Actor，请先用 list_actors 确认名称" % _label)
+if len(_matches) > 1:
+    raise ValueError(
+        "关卡里有 %d 个 Actor 都叫 '%s'，无法确定复制哪一个。请先删掉重复的。"
+        % (len(_matches), _label))
+_src = _matches[0]
+with unreal.ScopedEditorTransaction("UE5 Agent: 复制 " + _label):
+    _dup = _subsys.duplicate_actor(
+        _src, None, unreal.Vector(_offset[0], _offset[1], _offset[2]))
+    if _dup is None:
+        raise RuntimeError("duplicate_actor 返回 None，复制失败")
+    if _new_label:
+        _dup.set_actor_label(_new_label)
+_p = _dup.get_actor_location()
+_result = {"ok": True, "result": {
+    "source": _label,
+    "duplicated": {
+        "label": _dup.get_actor_label(),
+        "class": _dup.get_class().get_name(),
+        "location": [round(_p.x, 3), round(_p.y, 3), round(_p.z, 3)],
+    },
+    "actor_count": len(_subsys.get_all_level_actors()),
+}}
+"""
+
+# ---- 改名 ----
+TPL_RENAME_ACTOR = """
+import unreal
+_label = $actor_label
+_new_label = $new_label
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_matches = []
+for _a in _subsys.get_all_level_actors():
+    try:
+        if _a.get_actor_label() == _label:
+            _matches.append(_a)
+    except Exception:
+        continue
+if not _matches:
+    raise ValueError("当前关卡找不到名为 '%s' 的 Actor，请先用 list_actors 确认名称" % _label)
+if len(_matches) > 1:
+    raise ValueError(
+        "关卡里有 %d 个 Actor 都叫 '%s'，无法确定改哪一个。请先删掉重复的。"
+        % (len(_matches), _label))
+_actor = _matches[0]
+_old = _actor.get_actor_label()
+with unreal.ScopedEditorTransaction("UE5 Agent: 改名 " + _old):
+    _actor.set_actor_label(_new_label)
+_now = _actor.get_actor_label()
+if _now != _new_label:
+    raise RuntimeError("改名没生效：期望 '%s'，实际 '%s'" % (_new_label, _now))
+_result = {"ok": True, "result": {
+    "old_label": _old, "new_label": _now,
+    "class": _actor.get_class().get_name(),
+}}
+"""
+
+# ---- 读属性 ----
+# 支持点路径逐层下钻，例如 "light_component.intensity"。
+# 这条是照着 LightComponent 那条链实测出来的：Actor 本身没有 intensity，
+# 强度在它的 light_component 上，而 Remote Execution 拿不到编辑器 UI 里的属性面板。
+TPL_GET_ACTOR_PROPS = """
+import unreal
+_label = $actor_label
+_paths = $paths
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_matches = []
+for _a in _subsys.get_all_level_actors():
+    try:
+        if _a.get_actor_label() == _label:
+            _matches.append(_a)
+    except Exception:
+        continue
+if not _matches:
+    raise ValueError("当前关卡找不到名为 '%s' 的 Actor，请先用 list_actors 确认名称" % _label)
+if len(_matches) > 1:
+    raise ValueError("关卡里有 %d 个 Actor 都叫 '%s'，无法确定读哪一个。" % (len(_matches), _label))
+_actor = _matches[0]
+
+
+def _walk(_obj, _path):
+    _cur = _obj
+    for _seg in _path.split("."):
+        if _cur is None:
+            raise ValueError("属性路径 '%s' 中途取到 None" % _path)
+        _cur = _cur.get_editor_property(_seg)
+    return _cur
+
+
+def _plain(_v):
+    if _v is None or isinstance(_v, (bool, int, float, str)):
+        return _v
+    for _attr in ("x", "y", "z"):
+        if hasattr(_v, _attr):
+            try:
+                return [_plain(getattr(_v, _attr)) for _attr in ("x", "y", "z")]
+            except Exception:
+                break
+    for _attr in ("roll", "pitch", "yaw"):
+        if hasattr(_v, _attr):
+            try:
+                return {_attr: _plain(getattr(_v, _attr)) for _attr in ("roll", "pitch", "yaw")}
+            except Exception:
+                break
+    try:
+        return [_plain(x) for x in _v]
+    except Exception:
+        pass
+    return repr(_v)
+
+
+_got = {}
+_errors = {}
+for _pth in _paths:
+    try:
+        _got[_pth] = _plain(_walk(_actor, _pth))
+    except Exception as _ex:
+        _errors[_pth] = "%s: %s" % (type(_ex).__name__, _ex)
+_result = {"ok": True, "result": {
+    "label": _actor.get_actor_label(),
+    "class": _actor.get_class().get_name(),
+    "properties": _got,
+    "errors": _errors,
+}}
+"""
+
+# ---- 写属性 ----
+# 值支持 bool / int / float / str / 3 或 4 元素数组。
+# 写完一定回读一次再报成功，因为 UE 的属性 setter 里有一堆会静默忽略非法值的实现。
+TPL_SET_ACTOR_PROPS = """
+import unreal
+_label = $actor_label
+_props = $properties
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_matches = []
+for _a in _subsys.get_all_level_actors():
+    try:
+        if _a.get_actor_label() == _label:
+            _matches.append(_a)
+    except Exception:
+        continue
+if not _matches:
+    raise ValueError("当前关卡找不到名为 '%s' 的 Actor，请先用 list_actors 确认名称" % _label)
+if len(_matches) > 1:
+    raise ValueError("关卡里有 %d 个 Actor 都叫 '%s'，无法确定改哪一个。" % (len(_matches), _label))
+_actor = _matches[0]
+
+
+def _owner_and_name(_root, _path):
+    _segs = _path.split(".")
+    _cur = _root
+    for _seg in _segs[:-1]:
+        _cur = _cur.get_editor_property(_seg)
+    return _cur, _segs[-1]
+
+
+def _coerce(_v):
+    if isinstance(_v, list):
+        if len(_v) == 3:
+            return unreal.Vector(float(_v[0]), float(_v[1]), float(_v[2]))
+        if len(_v) == 4:
+            return unreal.LinearColor(float(_v[0]), float(_v[1]), float(_v[2]), float(_v[3]))
+        raise ValueError("数组属性只支持 3 元素（Vector）或 4 元素（LinearColor），收到 %d 个" % len(_v))
+    return _v
+
+
+_applied = {}
+_failed = {}
+with unreal.ScopedEditorTransaction("UE5 Agent: 设置属性 " + _label):
+    for _pth in sorted(_props.keys()):
+        try:
+            _owner, _name = _owner_and_name(_actor, _pth)
+            _owner.set_editor_property(_name, _coerce(_props[_pth]))
+            _readback = _owner.get_editor_property(_name)
+            if _readback is None or isinstance(_readback, (bool, int, float, str)):
+                _applied[_pth] = _readback
+            else:
+                _applied[_pth] = repr(_readback)[:120]
+        except Exception as _ex:
+            _failed[_pth] = "%s: %s" % (type(_ex).__name__, _ex)
+if _failed and not _applied:
+    raise ValueError("所有属性都没写成功：%s" % _failed)
+_result = {"ok": True, "result": {
+    "label": _actor.get_actor_label(),
+    "applied": _applied,
+    "failed": _failed,
+    "note": "applied 里的值是写完回读到的实际值，不是你以为写进去的值。",
+}}
+"""
+
+# ---- 保存关卡 ----
+# 不自动保存是刻意的：agent 每改一步就存盘，一旦改错就没有回退余地。
+# 所以保存是一个显式动作，由模型（或人）决定什么时候落盘。
+TPL_SAVE_LEVEL = """
+import unreal
+_subsys = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+_single = False
+_try_one = None
+try:
+    _single = bool(_subsys.save_current_level())
+except Exception as _ex:
+    _try_one = "%s: %s" % (type(_ex).__name__, _ex)
+_all = None
+_try_all = None
+if not _single:
+    try:
+        _all = bool(_subsys.save_all_dirty_levels())
+    except Exception as _ex:
+        _try_all = "%s: %s" % (type(_ex).__name__, _ex)
+if not _single and not _all:
+    raise RuntimeError(
+        "保存失败。save_current_level -> %s；save_all_dirty_levels -> %s。"
+        "常见原因：这个关卡从来没保存过（没有磁盘路径），需要先手动「另存为」一次。"
+        % (_try_one or _single, _try_all or _all))
+_result = {"ok": True, "result": {
+    "saved_current": _single,
+    "saved_all_dirty": _all,
+    "note": "已落盘。保存之后关卡修改就不可用 Ctrl+Z 撤销了，这一条由调用方自己负责。",
+}}
+"""
+
+# ---- 对准视口 ----
+# 截图只截"当前视口看到的东西"，所以 agent 想看某个 Actor 就得先把视口挪过去。
+# 单独做成工具而不是塞进 screenshot：挪视口会改变人正在看的画面，是副作用，
+# 不该在"我只是想截个图"的时候偷偷发生。
+TPL_FOCUS_VIEWPORT = """
+import unreal
+import math as _math
+_label = $actor_label
+_lvl = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+_subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_matches = []
+if _label:
+    for _a in _subsys.get_all_level_actors():
+        try:
+            if _a.get_actor_label() == _label:
+                _matches.append(_a)
+        except Exception:
+            continue
+    if not _matches:
+        raise ValueError("当前关卡找不到名为 '%s' 的 Actor，请先用 list_actors 确认名称" % _label)
+    if len(_matches) > 1:
+        raise ValueError("关卡里有 %d 个 Actor 都叫 '%s'，无法确定对准哪一个。" % (len(_matches), _label))
+    _target = _matches[0]
+    _c = _target.get_actor_location()
+    _center = unreal.Vector(_c.x, _c.y, _c.z)
+else:
+    _target = None
+    # 算包围盒时必须剔掉「背景类」Actor。世界分区关卡里 Landscape 会到
+    # -100800~75600，把这些算进去得到的中心点是 12 万单位外的荒野，
+    # 视口一挪过去就再也看不见自己做的东西了（实机验证踩过）。
+    _bg = ("landscape", "skyatmosphere", "exponentialheightfog",
+           "worldpartitionminimap", "skylight")
+    _xs, _ys, _zs = [], [], []
+    _fallback_xs, _fallback_ys, _fallback_zs = [], [], []
+    for _a in _subsys.get_all_level_actors():
+        try:
+            _p = _a.get_actor_location()
+        except Exception:
+            continue
+        _cn = ""
+        try:
+            _cn = _a.get_class().get_name().lower()
+        except Exception:
+            pass
+        _fallback_xs.append(_p.x)
+        _fallback_ys.append(_p.y)
+        _fallback_zs.append(_p.z)
+        if any(_b in _cn for _b in _bg):
+            continue
+        _xs.append(_p.x)
+        _ys.append(_p.y)
+        _zs.append(_p.z)
+    if not _xs:
+        _xs, _ys, _zs = _fallback_xs, _fallback_ys, _fallback_zs
+    if not _xs:
+        raise ValueError("关卡里没有任何带位置的 Actor，无法确定对准哪里")
+    _center = unreal.Vector((min(_xs) + max(_xs)) / 2.0,
+                            (min(_ys) + max(_ys)) / 2.0,
+                            (min(_zs) + max(_zs)) / 2.0)
+
+_dist = $distance
+_key = _lvl.get_active_viewport_config_key()
+_prev_loc, _prev_rot = _lvl.get_level_viewport_camera_info(_key)
+_prev_fov = _lvl.get_level_viewport_fov(_key)
+# 固定用一个略高的斜俯视角：既能看清物体轮廓，又不会正对着某个面拍成一片死黑。
+_yaw = 180.0
+_pitch = -25.0
+_dx = _math.cos(_math.radians(_yaw)) * _math.cos(_math.radians(_pitch)) * _dist
+_dy = _math.sin(_math.radians(_yaw)) * _math.cos(_math.radians(_pitch)) * _dist
+_dz = _math.sin(_math.radians(-_pitch)) * _dist
+_loc = unreal.Vector(_center.x + _dx, _center.y + _dy, _center.z + _dz)
+_rot = unreal.MathHelper.find_look_at_rotation(_loc, _center) if hasattr(unreal, "MathHelper") else None
+if _rot is None:
+    _rot = unreal.MathLibrary.find_look_at_rotation(_loc, _center)
+_lvl.set_level_viewport_camera_info(_loc, _rot, _key)
+_lvl.editor_invalidate_viewports()
+_new_loc, _new_rot = _lvl.get_level_viewport_camera_info(_key)
+_result = {"ok": True, "result": {
+    "target": _target.get_actor_label() if _target is not None else "(整个关卡)",
+    "camera_location": [round(_new_loc.x, 2), round(_new_loc.y, 2), round(_new_loc.z, 2)],
+    "camera_rotation": [round(_new_rot.roll, 2), round(_new_rot.pitch, 2), round(_new_rot.yaw, 2)],
+    "previous_location": [round(_prev_loc.x, 2), round(_prev_loc.y, 2), round(_prev_loc.z, 2)],
+    "previous_rotation": [round(_prev_rot.roll, 2), round(_prev_rot.pitch, 2), round(_prev_rot.yaw, 2)],
+    "note": "视口已经挪走了。要把相机原样放回去，把这里的 previous_location / "
+            "previous_rotation 原封不动传回本工具即可（不要用不带 label 的调用去「还原」，"
+            "那会重新框一遍整个场景，落在哪算哪）。",
+}}
+"""
+
+TPL_RESTORE_VIEWPORT = """
+import unreal
+_loc_raw = $location
+_rot_raw = $rotation
+_lvl = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+_key = _lvl.get_active_viewport_config_key()
+_prev_loc, _prev_rot = _lvl.get_level_viewport_camera_info(_key)
+_loc = unreal.Vector(float(_loc_raw[0]), float(_loc_raw[1]), float(_loc_raw[2]))
+_rot = unreal.Rotator(float(_rot_raw[0]), float(_rot_raw[1]), float(_rot_raw[2]))
+_lvl.set_level_viewport_camera_info(_loc, _rot, _key)
+_lvl.editor_invalidate_viewports()
+_new_loc, _new_rot = _lvl.get_level_viewport_camera_info(_key)
+_result = {"ok": True, "result": {
+    "camera_location": [round(_new_loc.x, 2), round(_new_loc.y, 2), round(_new_loc.z, 2)],
+    "camera_rotation": [round(_new_rot.roll, 2), round(_new_rot.pitch, 2), round(_new_rot.yaw, 2)],
+    "previous_location": [round(_prev_loc.x, 2), round(_prev_loc.y, 2), round(_prev_loc.z, 2)],
+    "previous_rotation": [round(_prev_rot.roll, 2), round(_prev_rot.pitch, 2), round(_prev_rot.yaw, 2)],
+    "note": "相机已按给定坐标还原。",
+}}
+"""
+
 TPL_SCREENSHOT = """
 import unreal
 import os as _os
@@ -261,15 +672,31 @@ try:
         raise ValueError("视口相机为空")
 except Exception:
     _cam_source = "scene_bounds"
+    # 同样的坑：把 Landscape / 天空盒算进包围盒，中心点会落在十几万单位外的荒野。
+    _bg = ("landscape", "skyatmosphere", "exponentialheightfog",
+           "worldpartitionminimap", "skylight")
     _xs, _ys, _zs = [], [], []
+    _fb_x, _fb_y, _fb_z = [], [], []
     for _a in _actors.get_all_level_actors():
         try:
             _p = _a.get_actor_location()
         except Exception:
             continue
+        _fb_x.append(_p.x)
+        _fb_y.append(_p.y)
+        _fb_z.append(_p.z)
+        _cn = ""
+        try:
+            _cn = _a.get_class().get_name().lower()
+        except Exception:
+            pass
+        if any(_b in _cn for _b in _bg):
+            continue
         _xs.append(_p.x)
         _ys.append(_p.y)
         _zs.append(_p.z)
+    if not _xs:
+        _xs, _ys, _zs = _fb_x, _fb_y, _fb_z
     if not _xs:
         raise ValueError("关卡里没有任何带位置的 Actor，无法确定取景范围")
     _cx = (min(_xs) + max(_xs)) / 2.0
@@ -325,18 +752,44 @@ TPL_FIND_ASSETS = """
 import unreal
 _path = $path
 _key = $name_contains
+_cls = $class_name
 _limit = $limit
 _key = _key.lower()
-_found = unreal.EditorAssetLibrary.list_assets(_path, recursive=True, include_folder=False)
+_cls = _cls.lower()
+
+# 走 AssetRegistry 而不是 EditorAssetLibrary.list_assets：
+# list_assets 只给路径，看不出类型，模型拿到一堆 /Game/xxx 没法判断哪个是材质、
+# 哪个是贴图。AssetRegistry 能同时给 class 和 path，且支持按类过滤。
+_reg = unreal.AssetRegistryHelpers.get_asset_registry()
+_found = _reg.get_assets_by_path(_path, True)
 _hits = []
-for _item in _found:
-    _s = str(_item)
-    if _key and _key not in _s.lower():
+_class_names = {}
+_matched = 0
+for _ad in _found:
+    try:
+        _pkg = str(_ad.package_name)
+        _cls_name = str(_ad.asset_class_path.asset_name) if hasattr(_ad, "asset_class_path") else str(_ad.asset_class)
+    except Exception:
         continue
-    _hits.append(_s)
-    if len(_hits) >= _limit:
-        break
-_result = {"ok": True, "result": {"total_matched": len(_hits), "assets": _hits}}
+    if _cls and _cls not in _cls_name.lower():
+        continue
+    if _key and _key not in _pkg.lower():
+        continue
+    # 统计要在截断之前做：只看前 limit 条会让人以为整个目录就这么多资产，
+    # 而 class_summary 也会偏成「前 N 条的类型分布」，那是误导。
+    _matched += 1
+    _class_names[_cls_name] = _class_names.get(_cls_name, 0) + 1
+    if len(_hits) < _limit:
+        _hits.append({"path": _pkg, "class": _cls_name})
+_result = {"ok": True, "result": {
+    "total_matched": _matched,
+    "returned": len(_hits),
+    "truncated": _matched > len(_hits),
+    "assets": _hits,
+    "class_summary": dict(sorted(_class_names.items(), key=lambda kv: -kv[1])),
+    "note": "path 是资产路径（不带 .AssetName 后缀），配合 class 字段一起看。" +
+            ("结果被 limit 截断，total_matched 才是真实匹配数。" if _matched > len(_hits) else ""),
+}}
 """
 
 TPL_RUN_PYTHON = """
@@ -522,9 +975,44 @@ class RemoteExecutionBackend(Backend):
             return render(TPL_FIND_ASSETS,
                           path=_s(kwargs.get("path") or "/Game"),
                           name_contains=_s(kwargs.get("name_contains") or ""),
+                          class_name=_s(kwargs.get("class_name") or ""),
                           limit=int(kwargs.get("limit") or 50))
         if op == "run_python":
             return render(TPL_RUN_PYTHON, code=_s(kwargs.get("code") or ""))
+        if op == "delete_actors":
+            labels = [str(v) for v in (kwargs.get("labels") or [])]
+            return render(TPL_DELETE_ACTORS,
+                          labels=json.dumps(labels, ensure_ascii=False),
+                          dry_run=bool(kwargs.get("dry_run", True)))
+        if op == "duplicate_actor":
+            return render(TPL_DUPLICATE_ACTOR,
+                          actor_label=_s(kwargs.get("actor_label") or ""),
+                          new_label=_s(kwargs.get("new_label") or ""),
+                          offset=json.dumps([float(v) for v in (kwargs.get("offset") or [0, 0, 0])]))
+        if op == "rename_actor":
+            return render(TPL_RENAME_ACTOR,
+                          actor_label=_s(kwargs.get("actor_label") or ""),
+                          new_label=_s(kwargs.get("new_label") or ""))
+        if op == "get_actor_props":
+            paths = [str(v) for v in (kwargs.get("paths") or [])]
+            return render(TPL_GET_ACTOR_PROPS,
+                          actor_label=_s(kwargs.get("actor_label") or ""),
+                          paths=json.dumps(paths, ensure_ascii=False))
+        if op == "set_actor_props":
+            return render(TPL_SET_ACTOR_PROPS,
+                          actor_label=_s(kwargs.get("actor_label") or ""),
+                          properties=json.dumps(kwargs.get("properties") or {},
+                                                ensure_ascii=False, default=str))
+        if op == "save_level":
+            return build(TPL_SAVE_LEVEL)
+        if op == "focus_viewport":
+            return render(TPL_FOCUS_VIEWPORT,
+                          actor_label=_s(kwargs.get("actor_label") or ""),
+                          distance=float(kwargs.get("distance") or 600.0))
+        if op == "restore_viewport":
+            return render(TPL_RESTORE_VIEWPORT,
+                          location=json.dumps(list(kwargs.get("location") or [])),
+                          rotation=json.dumps(list(kwargs.get("rotation") or [])))
         if op == "list_toolsets":
             return BODY_LIST_TOOLSETS
         if op == "get_toolset_schema":
