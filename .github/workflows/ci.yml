@@ -14,9 +14,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # 显式列组合，不用 os x python 叉乘：ubuntu-latest 已经滚到 26.04，
+      # 那个镜像上没有 3.9 的预编译包，setup-python 会直接失败。
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.9", "3.11", "3.13"]
+        include:
+          - os: ubuntu-22.04
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.9"
+          - os: windows-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.13"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
