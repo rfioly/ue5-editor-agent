@@ -65,7 +65,7 @@ def test_tools_list_uses_mcp_field_names():
     这个转换必须对，否则客户端列不出工具。"""
     responses, _ = drive([{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])
     tools = responses[0]["result"]["tools"]
-    assert len(tools) == 23, f"应有 23 个工具，实际 {len(tools)}"
+    assert len(tools) == 24, f"应有 24 个工具，实际 {len(tools)}"
     for tool in tools:
         assert set(tool) == {"name", "description", "inputSchema"}, f"字段不对: {set(tool)}"
         assert isinstance(tool["name"], str) and tool["name"]

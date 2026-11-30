@@ -260,6 +260,91 @@ class MockBackend(Backend):
         return {"source": source, "destination": dst, "renamed": True,
                 "note": "[mock] 假资产表，只改了内存里的路径"}
 
+    def _op_rename_assets(
+        self,
+        assets: list[str] = None,
+        pattern: str = "",
+        replacement: str = "",
+        dry_run: bool = True,
+    ) -> dict:
+        """批量改名。行为对齐真后端：整批拒绝、dry_run 默认、只改名字不改目录。"""
+        import re
+
+        paths = [str(p) for p in (assets or [])]
+        if not paths:
+            raise BackendError("assets 不能为空，请给出要改名的资产路径列表。")
+        if not pattern:
+            raise BackendError("pattern 不能为空，请给出要匹配的正则（只作用于资产名）。")
+        try:
+            rx = re.compile(pattern)
+        except Exception as exc:
+            raise BackendError(f"pattern 不是合法正则：{exc}") from exc
+
+        plan = []
+        missing = []
+        conflicts = []
+        seen_targets = {}
+        known = {a["path"].split(".")[0]: a for a in self.assets}
+        for raw in paths:
+            p = raw.split(".")[0]
+            if p not in known:
+                missing.append(p)
+                continue
+            directory, _, name = p.rpartition("/")
+            new_name = rx.sub(replacement, name)
+            if new_name == name:
+                continue
+            dst = directory + "/" + new_name
+            if dst in known:
+                conflicts.append(
+                    {"source": p, "destination": dst, "reason": "磁盘上已存在"}
+                )
+                continue
+            if dst in seen_targets:
+                conflicts.append(
+                    {
+                        "source": p,
+                        "destination": dst,
+                        "reason": f"与本批次 {seen_targets[dst]} 撞同一个目标名",
+                    }
+                )
+                continue
+            seen_targets[dst] = p
+            plan.append(
+                {"source": p, "destination": dst, "old_name": name, "new_name": new_name}
+            )
+
+        if missing:
+            raise BackendError(
+                f"这些资产不存在，整批不动：{missing}。请先用 find_assets 确认真实路径。"
+            )
+        if conflicts:
+            raise BackendError(
+                "这些目标会被撞掉，整批不动（覆盖会静默丢数据）："
+                f"{conflicts}。把 pattern 收窄一点，让每个资产改出来的名字互不相同。"
+            )
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "count": len(plan),
+                "plan": plan[:100],
+                "skipped": len(paths) - len(plan) - len(missing),
+                "note": "[mock] 预演。要真的改名，把 dry_run 设成 false。",
+            }
+
+        for item in plan:
+            known[item["source"]]["path"] = item["destination"]
+            known[item["destination"]] = known.pop(item["source"])
+        return {
+            "dry_run": False,
+            "renamed_count": len(plan),
+            "failed_count": 0,
+            "renamed": plan[:100],
+            "failed": [],
+            "note": "[mock] 假资产表，只改了内存里的路径",
+        }
+
     def _op_duplicate_asset(self, source: str = "", destination: str = "") -> dict:
         item = self._find_asset(source)
         dst = str(destination or "").strip()

@@ -158,6 +158,30 @@ def _tool_rename_asset(backend: Backend, source: str, destination: str) -> dict:
     return backend.call("rename_asset", source=src, destination=dst)
 
 
+def _tool_rename_assets(
+    backend: Backend,
+    assets: list[str],
+    pattern: str,
+    replacement: str = "",
+    dry_run: bool = True,
+) -> dict:
+    paths = [_require_asset_path(p, "assets") for p in (assets or [])]
+    if not paths:
+        raise ValueError("assets 不能为空，请给出要改名的资产路径列表。")
+    if not str(pattern or "").strip():
+        raise ValueError(
+            "pattern 不能为空。它是一条正则，只作用于资产名（不含目录），"
+            "例如把 SM_Chair_01 改成 SM_Chair 用 pattern=r'_\\d+$'。"
+        )
+    return backend.call(
+        "rename_assets",
+        assets=paths,
+        pattern=str(pattern),
+        replacement=str(replacement or ""),
+        dry_run=bool(dry_run),
+    )
+
+
 def _tool_duplicate_asset(backend: Backend, source: str, destination: str) -> dict:
     src = _require_asset_path(source, "source")
     dst = _require_asset_path(destination, "destination")
@@ -673,6 +697,40 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 "required": ["source", "destination"],
             },
             run=bind(_tool_rename_asset),
+        ),
+        Tool(
+            name="rename_assets",
+            description=(
+                "批量改名：给一批资产路径 + 一条正则 + 替换串，一次改完。"
+                "这就是「大纲/贴图批量重命名」那个一直没人解决的问题。"
+                "**默认 dry_run=True，只返回改名计划**。pattern 只作用于资产名、不含目录"
+                "（例如 r'_\\d+$' 去掉尾号）。一批里只要有一个不存在或目标已撞名，整批不动。"
+                "改名不会自动更新未加载资产里存的旧路径，批量前先对目标跑 find_asset_referencers。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "assets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要改名的资产路径列表，例如 [\"/Game/Tex/T_Rock_01\"]",
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": "正则，只匹配资产名部分，例如 \"_\\d+$\" 或 \"^(T|M)_\"",
+                    },
+                    "replacement": {
+                        "type": "string",
+                        "description": "替换串，支持反引用 \\1。留空则删除匹配到的部分",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "默认 true 只返回计划；false 才真的改名",
+                    },
+                },
+                "required": ["assets", "pattern"],
+            },
+            run=bind(_tool_rename_assets),
         ),
         Tool(
             name="duplicate_asset",

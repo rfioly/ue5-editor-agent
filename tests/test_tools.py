@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 23, f"工具数量应为 23，实际 {len(schemas)}"
+    assert len(schemas) == 24, f"工具数量应为 24，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]
@@ -230,3 +230,33 @@ def test_asset_tools_round_trip_through_the_mock_backend():
         "assets": ["/Game/Textures/T_Grid_v2"], "dry_run": False})
     assert ok is True, text
     assert not any("T_Grid_v2" in a["path"] for a in backend.assets)
+
+
+def test_rename_assets_tool_defaults_to_dry_run():
+    """批量改名比单个改名危险得多，默认必须是预演。"""
+    backend = MockBackend()
+    tools = build_tools(backend)
+    before = [a["path"] for a in backend.assets]
+
+    ok, text = execute_tool(tools, "rename_assets", {
+        "assets": ["/Game/Textures/T_Grid"], "pattern": "^T_", "replacement": "TEX_"})
+    assert ok is True, text
+    assert '"dry_run": true' in text
+    assert [a["path"] for a in backend.assets] == before, "预演不该改任何东西"
+
+
+def test_rename_assets_tool_requires_a_pattern():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "rename_assets", {"assets": ["/Game/Textures/T_Grid"]})
+    assert ok is False
+    assert "pattern" in text
+
+
+def test_rename_assets_tool_rejects_actor_labels_as_paths():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "rename_assets", {
+        "assets": ["DirectionalLight"], "pattern": "^D", "replacement": "L"})
+    assert ok is False
+    assert "/Game" in text

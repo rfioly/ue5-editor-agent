@@ -843,6 +843,96 @@ _result = {"ok": True, "result": {
 }}
 """
 
+TPL_RENAME_ASSETS = """
+import unreal
+import re as _re
+_paths = $assets
+_pattern = $pattern
+_replacement = $replacement
+_dry = $dry_run
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+
+if not _paths:
+    raise ValueError("assets 不能为空，请给出要改名的资产路径列表。")
+if not _pattern:
+    raise ValueError("pattern 不能为空，请给出要匹配的正则（只作用于资产名，不含目录）。")
+
+try:
+    _rx = _re.compile(_pattern)
+except Exception as _e:
+    raise ValueError("pattern 不是合法正则：%s" % _e)
+
+_plan = []
+_missing = []
+_conflicts = []
+_seen_targets = {}
+for _p in _paths:
+    _p = str(_p).split(".")[0]
+    if not _eas.does_asset_exist(_p):
+        _missing.append(_p)
+        continue
+    _dir, _sep, _name = _p.rpartition("/")
+    _new_name = _rx.sub(_replacement, _name)
+    if _new_name == _name:
+        continue  # 没匹配上，不动它，也不算失败
+    _dst = _dir + "/" + _new_name
+    if _eas.does_asset_exist(_dst) or _eas.does_directory_exist(_dst):
+        _conflicts.append({"source": _p, "destination": _dst, "reason": "磁盘上已存在"})
+        continue
+    # 批次内部也要查重：pattern 写宽了会让多个资产收敛到同一个名字。
+    # 这种情况必须整批拒绝，否则真跑时只有第一个成功、其余全部失败。
+    if _dst in _seen_targets:
+        _conflicts.append({"source": _p, "destination": _dst,
+                           "reason": "与本批次 %s 撞同一个目标名" % _seen_targets[_dst]})
+        continue
+    _seen_targets[_dst] = _p
+    _plan.append({"source": _p, "destination": _dst,
+                  "old_name": _name, "new_name": _new_name})
+
+if _missing:
+    raise ValueError("这些资产不存在，整批不动：%s。请先用 find_assets 确认真实路径。" % _missing)
+if _conflicts:
+    raise ValueError("这些目标会被撞掉，整批不动（覆盖会静默丢数据）：%s。"
+                     "把 pattern 收窄一点，让每个资产改出来的名字互不相同。" % _conflicts)
+
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True, "count": len(_plan),
+        "plan": _plan[:100],
+        "skipped": len(_paths) - len(_plan) - len(_missing),
+        "note": "预演。要真的改名，把 dry_run 设成 false。改名后引用只对已加载资产自动更新，"
+                "先对每个目标跑 find_asset_referencers。",
+    }}
+else:
+    _renamed = []
+    _failed = []
+    for _item in _plan:
+        try:
+            _ok = _eas.rename_asset(_item["source"], _item["destination"])
+            # 回读确认：实测过返回值与磁盘状态不一致的情况。
+            _exists_now = _eas.does_asset_exist(_item["destination"])
+            _still_old = _eas.does_asset_exist(_item["source"])
+            if _ok and _exists_now and not _still_old:
+                _renamed.append(_item)
+            else:
+                _failed.append({"source": _item["source"],
+                                "destination": _item["destination"],
+                                "returned": bool(_ok),
+                                "target_exists": bool(_exists_now),
+                                "source_still_exists": bool(_still_old)})
+        except Exception as _e:
+            _failed.append({"source": _item["source"],
+                            "destination": _item["destination"],
+                            "error": str(_e).split("\\n")[0][:200]})
+    if not _renamed:
+        raise RuntimeError("一个都没改成。失败详情：%s" % _failed[:5])
+    _result = {"ok": True, "result": {
+        "dry_run": False, "renamed_count": len(_renamed), "failed_count": len(_failed),
+        "renamed": _renamed[:100], "failed": _failed[:20],
+        "note": "改名已落盘。被其它资产引用的旧路径不会自动更新到未加载的资产里。",
+    }}
+"""
+
 TPL_DELETE_ASSET = """
 import unreal
 _paths = $assets
@@ -1215,6 +1305,13 @@ class RemoteExecutionBackend(Backend):
             return render(TPL_DUPLICATE_ASSET,
                           source=_s(kwargs.get("source") or ""),
                           destination=_s(kwargs.get("destination") or ""))
+        if op == "rename_assets":
+            assets = [str(v) for v in (kwargs.get("assets") or [])]
+            return render(TPL_RENAME_ASSETS,
+                          assets=json.dumps(assets, ensure_ascii=False),
+                          pattern=_s(kwargs.get("pattern") or ""),
+                          replacement=_s(kwargs.get("replacement") or ""),
+                          dry_run=bool(kwargs.get("dry_run", True)))
         if op == "delete_asset":
             assets = [str(v) for v in (kwargs.get("assets") or [])]
             return render(TPL_DELETE_ASSET,

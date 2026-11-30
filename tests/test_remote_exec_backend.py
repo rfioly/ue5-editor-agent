@@ -74,6 +74,12 @@ SAMPLE_CALLS = [
     ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock"}),
     ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock", "load_assets": True}),
     ("get_asset_props", {"asset": "/Game/Tex/T_Grid"}),
+    # ---- 第四轮：批量改名 ----
+    ("rename_assets", {"assets": ["/Game/Tex/T_Grid"],
+                       "pattern": "^T_", "replacement": "TEX_"}),
+    ("rename_assets", {"assets": ["/Game/Tex/T_Grid", "/Game/Props/SM_Chair"],
+                       "pattern": "_([0-9]+)$", "replacement": "_v\\1",
+                       "dry_run": False}),
 ]
 
 
@@ -112,7 +118,8 @@ def test_generated_body_has_no_template_escape_leftovers():
                             "$paths", "$properties", "$distance",
                             "$location", "$rotation",
                             "$source", "$destination", "$assets",
-                            "$recursive", "$load_assets", "$asset"):
+                            "$recursive", "$load_assets", "$asset",
+                            "$pattern", "$replacement"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -1040,5 +1047,149 @@ def test_get_asset_props_does_not_probe_material_fields_on_a_texture():
         errors = payload["result"]["errors"]
         assert "blend_mode" not in errors, f"不该去读材质字段，errors={list(errors)}"
         assert "two_sided" not in errors
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_assets_dry_run_reports_the_plan_and_changes_nothing():
+    """批量改名默认预演。真机跑过一次才知道这条有多必要——见下一条。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(
+            backend,
+            "rename_assets",
+            {"assets": ["/Game/Tex/T_Grid"], "pattern": "^T_", "replacement": "TEX_"},
+        )
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["dry_run"] is True
+        assert result["count"] == 1
+        assert result["plan"][0]["destination"] == "/Game/Tex/TEX_Grid"
+        # 预演不能真改
+        check = _run(backend, "get_asset_props", {"asset": "/Game/Tex/T_Grid"})
+        assert check["ok"] is True
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_assets_refuses_a_batch_that_collapses_to_one_name():
+    """真机踩过的坑：pattern 写宽了会让一批资产收敛到同一个目标名。
+
+    第一次真跑时 pattern=r"_\d+$" + replacement="" 把 SM_Item_01/02/03
+    全变成 SM_Item，只有第一个成功、另外两个失败，而且这种「成功一半」
+    让调用方无法判断当前处于什么状态。现在批次内部查重，整批拒绝。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        # 先造三个带尾号的资产
+        for i in (1, 2, 3):
+            _run(
+                backend,
+                "duplicate_asset",
+                {"source": "/Game/Tex/T_Grid", "destination": f"/Game/Tex/Batch_{i:02d}"},
+            )
+        payload = _run(
+            backend,
+            "rename_assets",
+            {
+                "assets": ["/Game/Tex/Batch_01", "/Game/Tex/Batch_02", "/Game/Tex/Batch_03"],
+                "pattern": "_[0-9]+$",
+                "replacement": "",
+                "dry_run": False,
+            },
+        )
+        assert payload["ok"] is False
+        assert "撞" in payload["error"]
+        # 整批拒绝：三个都还在原名下
+        for i in (1, 2, 3):
+            check = _run(backend, "get_asset_props", {"asset": f"/Game/Tex/Batch_{i:02d}"})
+            assert check["ok"] is True, f"Batch_{i:02d} 不该被改掉"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_assets_really_renames_when_names_stay_unique():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        for i in (1, 2):
+            _run(
+                backend,
+                "duplicate_asset",
+                {"source": "/Game/Tex/T_Grid", "destination": f"/Game/Tex/Pick_{i:02d}"},
+            )
+        payload = _run(
+            backend,
+            "rename_assets",
+            {
+                "assets": ["/Game/Tex/Pick_01", "/Game/Tex/Pick_02"],
+                "pattern": "_([0-9]+)$",
+                "replacement": "_v\\1",
+                "dry_run": False,
+            },
+        )
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["renamed_count"] == 2
+        assert result["failed_count"] == 0
+        for i in (1, 2):
+            check = _run(backend, "get_asset_props", {"asset": f"/Game/Tex/Pick_v{i:02d}"})
+            assert check["ok"] is True, f"Pick_v{i:02d} 应该存在"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_assets_refuses_the_whole_batch_when_one_source_is_missing():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(
+            backend,
+            "rename_assets",
+            {
+                "assets": ["/Game/Tex/T_Grid", "/Game/Tex/NoSuchThing"],
+                "pattern": "^T_",
+                "replacement": "TEX_",
+                "dry_run": False,
+            },
+        )
+        assert payload["ok"] is False
+        assert "不存在" in payload["error"]
+        check = _run(backend, "get_asset_props", {"asset": "/Game/Tex/T_Grid"})
+        assert check["ok"] is True, "整批拒绝时 T_Grid 不该被改名"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_assets_skips_assets_the_pattern_does_not_match():
+    """没匹配上的资产既不改、也不算失败——它们只是不在计划里。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(
+            backend,
+            "rename_assets",
+            {
+                "assets": ["/Game/Tex/T_Grid", "/Game/Props/SM_Chair"],
+                "pattern": "^T_",
+                "replacement": "TEX_",
+            },
+        )
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["count"] == 1, result
+        assert result["skipped"] == 1, result
     finally:
         fake_unreal.uninstall()
