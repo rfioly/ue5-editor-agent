@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 18, f"工具数量应为 18，实际 {len(schemas)}"
+    assert len(schemas) == 23, f"工具数量应为 23，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]
@@ -179,3 +179,54 @@ def test_screenshot_schema_documents_the_ui_limitation():
     description = tools["screenshot"].description
     assert "Slate" in description
     assert "删除" in description, "要说明临时 Actor 会被清理，否则用户不敢用"
+
+
+def test_asset_tools_reject_actor_labels_masquerading_as_paths():
+    """最常见的错法：把 Actor 的 label 当成资产路径传进来。
+
+    模型分不清「关卡里的对象」和「资产」是常态，所以这一层要挡住并给出提示。
+    """
+    backend = MockBackend()
+    tools = build_tools(backend)
+    for name, args in (
+        ("rename_asset", {"source": "DirectionalLight", "destination": "/Game/X/X"}),
+        ("get_asset_props", {"asset": "Floor"}),
+        ("find_asset_referencers", {"asset": "SM_Chair"}),
+    ):
+        ok, text = execute_tool(tools, name, args)
+        assert ok is False, f"{name} 应该拒绝裸名字"
+        assert "/Game" in text, f"{name} 的报错要示范正确写法"
+
+
+def test_delete_asset_tool_defaults_to_dry_run():
+    """工具层的默认值必须是预演。签名改了测试会立刻红。"""
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "delete_asset", {"assets": ["/Game/Textures/T_Grid"]})
+    assert ok is True, text
+    assert backend.assets, "预演阶段不能真删"
+    assert "dry_run" in text
+
+
+def test_asset_tools_round_trip_through_the_mock_backend():
+    """复一份、改个名、查引用、删掉——整条链路走得通。"""
+    backend = MockBackend()
+    tools = build_tools(backend)
+
+    ok, text = execute_tool(tools, "duplicate_asset", {
+        "source": "/Game/Textures/T_Grid", "destination": "/Game/Textures/T_Grid_Copy"})
+    assert ok is True, text
+
+    ok, text = execute_tool(tools, "rename_asset", {
+        "source": "/Game/Textures/T_Grid_Copy", "destination": "/Game/Textures/T_Grid_v2"})
+    assert ok is True, text
+
+    ok, text = execute_tool(tools, "find_asset_referencers", {
+        "asset": "/Game/StarterContent/Materials/M_Rock"})
+    assert ok is True, text
+    assert "referencer_count" in text
+
+    ok, text = execute_tool(tools, "delete_asset", {
+        "assets": ["/Game/Textures/T_Grid_v2"], "dry_run": False})
+    assert ok is True, text
+    assert not any("T_Grid_v2" in a["path"] for a in backend.assets)

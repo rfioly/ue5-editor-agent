@@ -404,13 +404,146 @@ class _AssetRegistryHelpers:
         return _AssetRegistry(list(_AssetRegistryHelpers.entries))
 
 
+class _FakeAssetSubsystem:
+    """假 EditorAssetSubsystem。
+
+    路径语义刻意与真引擎对齐：
+    - does_asset_exist 认带 ".AssetName" 后缀和不带的两种写法；
+    - rename_asset 是 2 个参数（实测 5.8.2 传第 3 个会 TypeError）；
+    - delete_asset 是 Force Delete，不检查引用；
+    - delete_directory 只在目录空了才移除目录本身。
+    """
+
+    def __init__(self, assets=None, referencers=None):
+        self.assets: dict[str, object] = dict(assets or {
+            "/Game/Props/SM_Chair": {"class": "StaticMesh"},
+            "/Game/Mats/M_Rock": {"class": "Material"},
+            "/Game/Tex/T_Grid": {"class": "Texture2D"},
+        })
+        self.dirs: set[str] = {"/Game"}
+        self.referencers: dict[str, list[str]] = dict(referencers or {})
+
+    # -- 辅助 --
+    @staticmethod
+    def _bare(path: str) -> str:
+        return str(path or "").split(".")[0]
+
+    def does_asset_exist(self, path):
+        return self._bare(path) in self.assets
+
+    def does_directory_exist(self, path):
+        want = str(path or "").rstrip("/")
+        return any(d == want or d.startswith(want + "/") for d in self.dirs)
+
+    def make_directory(self, path):
+        self.dirs.add(str(path or "").rstrip("/"))
+        return True
+
+    def list_assets(self, directory, recursive=True, include_folder=False):
+        prefix = str(directory or "").rstrip("/") + "/"
+        out = [p + "." + p.rsplit("/", 1)[-1] for p in self.assets if p.startswith(prefix)]
+        if not recursive:
+            out = [p for p in out if "/" not in p[len(prefix):]]
+        return out
+
+    # -- 资产 --
+    def rename_asset(self, source_asset_path, destination_asset_path):
+        src, dst = self._bare(source_asset_path), self._bare(destination_asset_path)
+        if src not in self.assets:
+            return False
+        item = self.assets.pop(src)
+        self.assets[dst] = item
+        if src in self.referencers:
+            self.referencers[dst] = self.referencers.pop(src)
+        return True
+
+    def duplicate_asset(self, source_asset_path, destination_asset_path):
+        src, dst = self._bare(source_asset_path), self._bare(destination_asset_path)
+        if src not in self.assets or dst in self.assets:
+            return None
+        self.assets[dst] = dict(self.assets[src])
+        return object()
+
+    def delete_asset(self, asset_path_to_delete):
+        return self.assets.pop(self._bare(asset_path_to_delete), None) is not None
+
+    def delete_directory(self, directory_path):
+        prefix = str(directory_path or "").rstrip("/") + "/"
+        hit = [p for p in self.assets if p.startswith(prefix)]
+        for p in hit:
+            del self.assets[p]
+        self.dirs = {d for d in self.dirs if not d.startswith(prefix[:-1])} or {"/Game"}
+        return True
+
+    def save_asset(self, asset_to_save, only_if_is_dirty=True):
+        return self.does_asset_exist(asset_to_save)
+
+    def find_asset_data(self, asset_path):
+        bare = self._bare(asset_path)
+        if bare not in self.assets:
+            return None
+        return _AssetData(bare, self.assets[bare]["class"])
+
+    def find_package_referencers_for_asset(self, asset_path, load_assets_to_confirm=False):
+        return list(self.referencers.get(self._bare(asset_path), []))
+
+    def load_asset(self, asset_path):
+        bare = self._bare(asset_path)
+        if bare not in self.assets:
+            return None
+        return _FakeAssetObject(bare, self.assets[bare]["class"])
+
+
+class _FakeAssetObject:
+    """假资产对象，只需要 get_class() / get_path_name() 和有限的 get_editor_property。
+
+    刻意对齐真引擎：Texture2D 的尺寸没有 "dimensions" 属性（5.8 实测不存在），
+    只能走 blueprint_get_size_x/y。桩要照抄这个形状，否则模板在离线上过了、
+    上真机就 AttributeError。
+    """
+
+    def __init__(self, path, cls):
+        self._path = path
+        self._cls = cls
+        self._props = {"srgb": True, "compression_settings": "TC_DEFAULT"}
+
+    def get_class(self):
+        return types.SimpleNamespace(get_name=lambda: self._cls)
+
+    def get_path_name(self):
+        return self._path + "." + self._path.rsplit("/", 1)[-1]
+
+    def blueprint_get_size_x(self):
+        if not self._cls.startswith("Texture"):
+            raise AttributeError("blueprint_get_size_x")
+        return 64
+
+    def blueprint_get_size_y(self):
+        if not self._cls.startswith("Texture"):
+            raise AttributeError("blueprint_get_size_y")
+        return 64
+
+    def get_num_triangles(self, lod=0):
+        if not self._cls.endswith("Mesh") and self._cls != "StaticMesh":
+            raise AttributeError("get_num_triangles")
+        return 12
+
+    def get_editor_property(self, name, *args):
+        if name in self._props:
+            return self._props[name]
+        if args:
+            return args[0]
+        raise Exception(f"Failed to find property '{name}' on '{self._cls}'")
+
+
 def install(actor_subsystem=None, editor_subsystem=None,
-           level_subsystem=None) -> types.ModuleType:
+           level_subsystem=None, asset_subsystem=None) -> types.ModuleType:
     """把假 unreal 装进 sys.modules，返回模块对象。
 
     actor_subsystem:  可选，替换默认的关卡子系统（测歧义等场景时用）。
     editor_subsystem: 可选，替换默认的编辑器子系统（测视口相机拿不到时的兜底）。
     level_subsystem:  可选，替换默认的关卡编辑器子系统（测保存/视口失败路径）。
+    asset_subsystem:  可选，替换默认的资产子系统（测改名/删除/引用查询）。
     """
     module = types.ModuleType("unreal")
     module.Object = Object
@@ -420,6 +553,7 @@ def install(actor_subsystem=None, editor_subsystem=None,
     module.EditorActorSubsystem = type("EditorActorSubsystem", (), {})
     module.UnrealEditorSubsystem = type("UnrealEditorSubsystem", (), {})
     module.LevelEditorSubsystem = type("LevelEditorSubsystem", (), {})
+    module.EditorAssetSubsystem = type("EditorAssetSubsystem", (), {})
     module.ScopedEditorTransaction = _ScopedEditorTransaction
     module.Paths = _Paths
     module.SystemLibrary = _SystemLibrary
@@ -440,6 +574,7 @@ def install(actor_subsystem=None, editor_subsystem=None,
         module.EditorActorSubsystem: actor_subsystem or _ActorSubsystem(),
         module.UnrealEditorSubsystem: editor_subsystem or _UnrealEditorSubsystem(),
         module.LevelEditorSubsystem: level_subsystem or _LevelEditorSubsystem(),
+        module.EditorAssetSubsystem: asset_subsystem or _FakeAssetSubsystem(),
     }
     module.get_editor_subsystem = lambda cls: _subsystems.get(cls)
     module.load_class = lambda outer, path: None

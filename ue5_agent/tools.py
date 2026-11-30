@@ -139,6 +139,60 @@ def _tool_run_python(backend: Backend, code: str) -> dict:
     return backend.call("run_python", code=str(code))
 
 
+def _require_asset_path(value: str, field: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{field} 不能为空。请先用 find_assets 拿到真实路径。")
+    if not text.startswith("/Game") and not text.startswith("/Engine"):
+        raise ValueError(
+            f"{field} 看起来不是资产路径：{text}。资产路径以 /Game/ 或 /Engine/ 开头，"
+            "例如 /Game/Props/SM_Chair（不要写成关卡对象名）。")
+    return text
+
+
+def _tool_rename_asset(backend: Backend, source: str, destination: str) -> dict:
+    src = _require_asset_path(source, "source")
+    dst = _require_asset_path(destination, "destination")
+    if src.split(".")[0] == dst.split(".")[0]:
+        raise ValueError("source 与 destination 相同，没有可改的。")
+    return backend.call("rename_asset", source=src, destination=dst)
+
+
+def _tool_duplicate_asset(backend: Backend, source: str, destination: str) -> dict:
+    src = _require_asset_path(source, "source")
+    dst = _require_asset_path(destination, "destination")
+    if src.split(".")[0] == dst.split(".")[0]:
+        raise ValueError("source 与 destination 相同，没有可复制的。")
+    return backend.call("duplicate_asset", source=src, destination=dst)
+
+
+def _tool_delete_asset(
+    backend: Backend,
+    assets: list[str],
+    dry_run: bool = True,
+    recursive: bool = True,
+) -> dict:
+    paths = [_require_asset_path(p, "assets") for p in (assets or [])]
+    if not paths:
+        raise ValueError("assets 不能为空。请给出要删的资产路径列表。")
+    return backend.call(
+        "delete_asset", assets=paths, dry_run=bool(dry_run), recursive=bool(recursive))
+
+
+def _tool_find_asset_referencers(
+    backend: Backend, asset: str, load_assets: bool = False
+) -> dict:
+    return backend.call(
+        "find_asset_referencers",
+        asset=_require_asset_path(asset, "asset"),
+        load_assets=bool(load_assets),
+    )
+
+
+def _tool_get_asset_props(backend: Backend, asset: str) -> dict:
+    return backend.call("get_asset_props", asset=_require_asset_path(asset, "asset"))
+
+
 # ---- ToolsetRegistry：Epic 5.8 自带的能力注册表 ----
 # 注意：它不是"830 个工具随便用"。当前探到的实际情况是只有少数 toolset 注册上台
 # （AgentSkillToolset、BehaviorTreeTools 等），更多要靠启用对应的 Editor Toolset 插件。
@@ -601,6 +655,101 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 },
             },
             run=bind(_tool_find_assets),
+        ),
+        Tool(
+            name="rename_asset",
+            description=(
+                "把资产移动到新路径（改名 = 移动）。例如 /Game/Old/T_Rock → /Game/New/T_Rock_01。"
+                "**这是 UE 里最容易出事的操作之一**：资产被别的关卡/蓝图引用时，改名会让引用指向新路径。"
+                "已加载的引用会自动更新，没加载的不会。所以批量改名之前先对每个资产调 find_asset_referencers，"
+                "确认有多少东西在用旧路径。目标路径已存在时工具会直接拒绝（不覆盖，覆盖会静默丢数据）。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "现有资产路径，例如 /Game/Props/SM_Chair"},
+                    "destination": {"type": "string", "description": "新路径（含文件名），例如 /Game/Props/Renamed/SM_Chair_01"},
+                },
+                "required": ["source", "destination"],
+            },
+            run=bind(_tool_rename_asset),
+        ),
+        Tool(
+            name="duplicate_asset",
+            description=(
+                "复制一个资产到新路径，原件不动。用来做变体（同一张贴图的不同压缩设置、"
+                "同一个材质的不同实例）。目标已存在时会拒绝，不覆盖。"
+                "复制出来的资产是独立的，改它不影响原件。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "源资产路径"},
+                    "destination": {"type": "string", "description": "副本路径"},
+                },
+                "required": ["source", "destination"],
+            },
+            run=bind(_tool_duplicate_asset),
+        ),
+        Tool(
+            name="delete_asset",
+            description=(
+                "删除资产或整个资产目录。**默认 dry_run=True，只返回会删什么。**"
+                "这是 Force Delete：不检查有没有被引用，被引用的东西会变成空引用；"
+                "也不进撤销栈，删完就没了。所以要真删必须显式传 dry_run: false。"
+                "一批里只要有一个路径找不到，整批拒绝，不删一半。"
+                "传目录路径时会递归删除里面所有资产（recursive 控制是否递归）。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "assets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要删的资产路径或目录路径列表",
+                    },
+                    "dry_run": {"type": "boolean", "description": "默认 true，只报告不删"},
+                    "recursive": {"type": "boolean", "description": "目录是否递归，默认 true"},
+                },
+                "required": ["assets"],
+            },
+            run=bind(_tool_delete_asset),
+        ),
+        Tool(
+            name="find_asset_referencers",
+            description=(
+                "查有哪些资产引用了目标资产（软引用和硬引用都算）。"
+                "**改名或删除资产之前必须先调这个**，否则你无法判断会不会弄坏别人的东西。"
+                "返回为空说明没人在用，改名/删除是安全的。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "asset": {"type": "string", "description": "目标资产路径"},
+                    "load_assets": {
+                        "type": "boolean",
+                        "description": "是否加载资产来确认引用，默认 false。慢但更准",
+                    },
+                },
+                "required": ["asset"],
+            },
+            run=bind(_tool_find_asset_referencers),
+        ),
+        Tool(
+            name="get_asset_props",
+            description=(
+                "读资产的关键属性（贴图尺寸、压缩设置、sRGB、材质参数、LOD 组等）。"
+                "只挑了最常用的只读字段，取不到的字段直接跳过不报错。"
+                "要读任意属性或写属性请用 run_python——资产类太多，通用点路径读写没法保证正确。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "asset": {"type": "string", "description": "资产路径"},
+                },
+                "required": ["asset"],
+            },
+            run=bind(_tool_get_asset_props),
         ),
         Tool(
             name="run_python",

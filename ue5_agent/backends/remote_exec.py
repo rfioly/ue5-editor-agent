@@ -792,6 +792,234 @@ _result = {"ok": True, "result": {
 }}
 """
 
+TPL_RENAME_ASSET = """
+import unreal
+_src = $source
+_dst = $destination
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+
+if not _eas.does_asset_exist(_src):
+    raise ValueError("资产不存在：%s。请先用 find_assets 确认真实路径（不带 .AssetName 后缀）。" % _src)
+if _eas.does_asset_exist(_dst):
+    # 覆盖已有资产会造成静默丢数据，这里直接拒绝。
+    raise ValueError("目标已存在：%s。换个名字，或先用 delete_asset 清掉。" % _dst)
+
+_ok = _eas.rename_asset(_src, _dst)
+if not _ok:
+    raise RuntimeError("重命名返回 False：%s -> %s。常见原因是磁盘只读或文件被其它程序占用。" % (_src, _dst))
+# 回读确认，不只信返回值 —— 实测过 delete_asset 返回 False 但其实删掉了的情况。
+_existed_now = _eas.does_asset_exist(_dst)
+_still_old = _eas.does_asset_exist(_src)
+if not _existed_now or _still_old:
+    raise RuntimeError("重命名报告的返回值与磁盘状态不一致：目标存在=%s，源仍存在=%s。"
+                       % (_existed_now, _still_old))
+_result = {"ok": True, "result": {
+    "source": _src, "destination": _dst, "renamed": True,
+    "note": "移动会让引用它的关卡/蓝图指向新路径，但只对已被加载的资产自动生效；"
+            "用 find_asset_referencers 确认有没有别处还在用旧路径。",
+}}
+"""
+
+TPL_DUPLICATE_ASSET = """
+import unreal
+_src = $source
+_dst = $destination
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+
+if not _eas.does_asset_exist(_src):
+    raise ValueError("资产不存在：%s。请先用 find_assets 确认真实路径。" % _src)
+if _eas.does_asset_exist(_dst):
+    raise ValueError("目标已存在：%s。duplicate 不会覆盖，请换个名字。" % _dst)
+
+_obj = _eas.duplicate_asset(_src, _dst)
+if _obj is None:
+    raise RuntimeError("复制返回 None：%s -> %s。目录不存在或磁盘只读。" % (_src, _dst))
+_ok = _eas.does_asset_exist(_dst)
+if not _ok:
+    raise RuntimeError("复制调用没报错，但目标资产不存在：%s" % _dst)
+_result = {"ok": True, "result": {
+    "source": _src, "destination": _dst, "duplicated": True,
+    "note": "副本是独立资产，改它不影响原件。",
+}}
+"""
+
+TPL_DELETE_ASSET = """
+import unreal
+_paths = $assets
+_dry = $dry_run
+_recursive = $recursive
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+
+if not _paths:
+    raise ValueError("assets 不能为空，请给出要删的资产路径列表。")
+
+# 目录删除走另一条路：delete_directory 是递归的，而 delete_asset 只删单个包。
+_plan = []
+_missing = []
+for _p in _paths:
+    _p = str(_p)
+    if _eas.does_asset_exist(_p):
+        _plan.append({"path": _p, "kind": "asset"})
+    elif _eas.does_directory_exist(_p):
+        _contents = list(_eas.list_assets(_p, _recursive, False))
+        _plan.append({"path": _p, "kind": "directory",
+                      "asset_count": len(_contents),
+                      "sample": _contents[:5]})
+    else:
+        _missing.append(_p)
+
+if _missing:
+    # 整批拒绝，不删一半 —— 调用方没法判断当前处于什么状态。
+    raise ValueError("以下路径既不是资产也不是目录，整批操作已取消：%s" % "、".join(_missing))
+
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True, "count": len(_plan), "would_delete": _plan,
+        "note": "预演。要真的删，把 dry_run 设成 false。注意这一步不进撤销栈。",
+    }}
+else:
+    _done, _failed = [], []
+    for _item in _plan:
+        try:
+            if _item["kind"] == "asset":
+                _ok = _eas.delete_asset(_item["path"])
+            else:
+                _ok = _eas.delete_directory(_item["path"])
+            if not _ok:
+                _failed.append({"path": _item["path"], "error": "接口返回 False"})
+            else:
+                _done.append(_item["path"])
+        except Exception as _e:
+            _failed.append({"path": _item["path"], "error": str(_e)})
+    if not _done:
+        raise RuntimeError("一条都没删成：%s" % _failed)
+    _result = {"ok": True, "result": {
+        "dry_run": False, "deleted": _done, "failed": _failed,
+        "note": "已删除，不可撤销。有 failed 的话逐条看 error。",
+    }}
+"""
+
+TPL_LIST_ASSET_REFERENCERS = """
+import unreal
+_path = $asset
+_load = $load_assets
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+if not _eas.does_asset_exist(_path):
+    raise ValueError("资产不存在：%s" % _path)
+_refs = _eas.find_package_referencers_for_asset(_path, _load)
+_refs = [str(_r) for _r in _refs]
+_result = {"ok": True, "result": {
+    "asset": _path,
+    "referencer_count": len(_refs),
+    "referencers": _refs[:50],
+    "truncated": len(_refs) > 50,
+    "note": ("没有其它资产引用它，改名或删除是安全的。"
+             if not _refs else
+             "这些资产引用了它。改名会自动更新引用（仅限已加载的），"
+             "但删除会让它们变成空引用。"),
+}}
+"""
+
+TPL_GET_ASSET_PROPS = """
+import unreal
+_path = $asset
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+if not _eas.does_asset_exist(_path):
+    raise ValueError("资产不存在：%s。请先用 find_assets 确认真实路径。" % _path)
+_obj = _eas.load_asset(_path)
+if _obj is None:
+    raise RuntimeError("加载失败：%s" % _path)
+
+def _plain(_v):
+    try:
+        if _v is None or isinstance(_v, (str, int, float, bool)):
+            return _v
+        if hasattr(_v, "x") and hasattr(_v, "y") and hasattr(_v, "z"):
+            return [round(float(_v.x), 4), round(float(_v.y), 4), round(float(_v.z), 4)]
+        if hasattr(_v, "r") and hasattr(_v, "g") and hasattr(_v, "b"):
+            return [round(float(_v.r), 4), round(float(_v.g), 4), round(float(_v.b), 4)]
+        # 枚举（如 TextureCompressionSettings）取名字比取数字有用
+        if hasattr(_v, "name") and type(_v).__name__.startswith(("Texture", "Enum")):
+            return str(_v.name)
+        if hasattr(_v, "__iter__") and not hasattr(_v, "get_path_name"):
+            return [_plain(_i) for _i in list(_v)[:32]]
+        if hasattr(_v, "get_path_name"):
+            return str(_v.get_path_name())
+        return repr(_v)
+    except Exception:
+        return repr(_v)
+
+_props = {}
+_errors = {}
+
+def _take(_attr, _label=None):
+    try:
+        _props[_label or _attr] = _plain(_obj.get_editor_property(_attr))
+    except Exception as _e:
+        _errors[_label or _attr] = str(_e).split("\\n")[0][:160]
+
+_cls_name = ""
+try:
+    _cls_name = _obj.get_class().get_name()
+except Exception:
+    pass
+_props["class"] = _cls_name
+_props["path"] = str(_obj.get_path_name())
+
+# 按类分派：不同资产类根本没有共同字段，硬取一堆会得到一片 MISSING。
+if _cls_name in ("Texture2D", "TextureCube", "TextureRenderTarget2D"):
+    # 尺寸必须走 blueprint_get_size_*，直接 get_editor_property("dimensions") 在 5.8 上不存在。
+    try:
+        _props["size"] = [int(_obj.blueprint_get_size_x()), int(_obj.blueprint_get_size_y())]
+    except Exception as _e:
+        _errors["size"] = str(_e).split("\\n")[0][:160]
+    for _a in ("srgb", "compression_settings", "lod_group", "never_stream",
+               "num_cinematic_mip_levels", "address_x", "address_y", "filter"):
+        _take(_a)
+elif _cls_name in ("Material", "MaterialInstanceConstant", "MaterialInstance"):
+    for _a in ("base_material", "parent", "two_sided", "opacity_mask_clip_value",
+               "blend_mode", "shading_model"):
+        _take(_a)
+    # 参数值没有公开的枚举接口（MaterialLibrary.get_*_parameter_names 在 5.8 不存在），
+    # 只能把整个数组读出来——有就是有，没有就空。
+    for _a in ("scalar_parameter_values", "vector_parameter_values",
+               "texture_parameter_values", "static_switch_parameter_values"):
+        _take(_a)
+elif _cls_name in ("StaticMesh", "SkeletalMesh"):
+    for _a in ("lod_group", "num_lods", "nanite_settings", "static_materials",
+               "skeletal_materials"):
+        _take(_a)
+    try:
+        _props["triangle_count"] = int(_obj.get_num_triangles(0))
+    except Exception:
+        pass
+    try:
+        _props["lod_count"] = int(_obj.get_num_lods())
+    except Exception:
+        pass
+elif _cls_name == "Blueprint":
+    for _a in ("blueprint_type", "generated_class", "parent_class"):
+        _take(_a)
+else:
+    # 未知类：给几个所有资产都有的字段，再列出它自己声明的可见属性名。
+    for _a in ("asset_import_data",):
+        _take(_a)
+    try:
+        _names = [n for n in dir(_obj) if not n.startswith("_")]
+        _props["available_methods"] = _names[:60]
+    except Exception:
+        pass
+
+_result = {"ok": True, "result": {
+    "asset": _path,
+    "class": _cls_name,
+    "properties": _props,
+    "errors": _errors,
+    "note": ("取不到的字段放进 errors 不算失败——资产类之间字段差异很大，"
+             "工具会按类只取有意义的那些。要读任意属性请用 run_python。"),
+}}
+"""
+
 TPL_RUN_PYTHON = """
 import unreal
 import io
@@ -979,6 +1207,26 @@ class RemoteExecutionBackend(Backend):
                           limit=int(kwargs.get("limit") or 50))
         if op == "run_python":
             return render(TPL_RUN_PYTHON, code=_s(kwargs.get("code") or ""))
+        if op == "rename_asset":
+            return render(TPL_RENAME_ASSET,
+                          source=_s(kwargs.get("source") or ""),
+                          destination=_s(kwargs.get("destination") or ""))
+        if op == "duplicate_asset":
+            return render(TPL_DUPLICATE_ASSET,
+                          source=_s(kwargs.get("source") or ""),
+                          destination=_s(kwargs.get("destination") or ""))
+        if op == "delete_asset":
+            assets = [str(v) for v in (kwargs.get("assets") or [])]
+            return render(TPL_DELETE_ASSET,
+                          assets=json.dumps(assets, ensure_ascii=False),
+                          dry_run=bool(kwargs.get("dry_run", True)),
+                          recursive=bool(kwargs.get("recursive", True)))
+        if op == "find_asset_referencers":
+            return render(TPL_LIST_ASSET_REFERENCERS,
+                          asset=_s(kwargs.get("asset") or ""),
+                          load_assets=bool(kwargs.get("load_assets", False)))
+        if op == "get_asset_props":
+            return render(TPL_GET_ASSET_PROPS, asset=_s(kwargs.get("asset") or ""))
         if op == "delete_actors":
             labels = [str(v) for v in (kwargs.get("labels") or [])]
             return render(TPL_DELETE_ACTORS,

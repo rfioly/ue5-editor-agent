@@ -63,6 +63,17 @@ SAMPLE_CALLS = [
     ("restore_viewport", {"location": [1.5, -2.5, 3.25],
                           "rotation": [-10.0, -25.0, 137.5]}),
     ("find_assets", {"path": "/Game", "class_name": "Material", "limit": 5}),
+    # ---- 第三轮新增的 5 个资产操作 ----
+    ("rename_asset", {"source": "/Game/Props/SM_Chair",
+                      "destination": "/Game/Props/SM_Chair_01"}),
+    ("duplicate_asset", {"source": "/Game/Props/SM_Chair",
+                         "destination": "/Game/Props/SM_Chair_Copy"}),
+    ("delete_asset", {"assets": ["/Game/Tex/T_Grid"]}),
+    ("delete_asset", {"assets": ["/Game/Tex", "/Game/Props/SM_Chair"], "dry_run": False,
+                      "recursive": False}),
+    ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock"}),
+    ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock", "load_assets": True}),
+    ("get_asset_props", {"asset": "/Game/Tex/T_Grid"}),
 ]
 
 
@@ -99,7 +110,9 @@ def test_generated_body_has_no_template_escape_leftovers():
                             "$width", "$height", "$out_dir", "$file_name", "$fov",
                             "$labels", "$dry_run", "$new_label", "$offset",
                             "$paths", "$properties", "$distance",
-                            "$location", "$rotation"):
+                            "$location", "$rotation",
+                            "$source", "$destination", "$assets",
+                            "$recursive", "$load_assets", "$asset"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -804,5 +817,228 @@ def test_focus_viewport_ignores_world_spanning_background_actors():
         # 相机落在几百单位内；如果 Landscape 被算进去，x/y 会是负十几万。
         assert abs(loc[0]) < 2000 and abs(loc[1]) < 2000, \
             f"包围盒被 Landscape 拉走了，相机落在 {loc}"
+    finally:
+        fake_unreal.uninstall()
+
+
+# ---- 第三轮：资产操作 ----
+
+def test_rename_asset_moves_the_package_and_verifies_disk_state():
+    """改名要回读确认。真机上实测过 delete_asset 返回 False 但其实删掉了，
+    所以这些接口的返回值不能盲信，必须查磁盘。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "rename_asset", {
+            "source": "/Game/Props/SM_Chair",
+            "destination": "/Game/Props/SM_Chair_01",
+        })
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["destination"] == "/Game/Props/SM_Chair_01"
+        assert "/Game/Props/SM_Chair_01" in assets.assets
+        assert "/Game/Props/SM_Chair" not in assets.assets
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_asset_refuses_to_overwrite_an_existing_asset():
+    """目标已存在必须拒绝。覆盖等于静默丢掉别人的资产。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "rename_asset", {
+            "source": "/Game/Props/SM_Chair",
+            "destination": "/Game/Mats/M_Rock",
+        })
+        assert payload["ok"] is False
+        assert "已存在" in payload["error"]
+        # 两边都还在，一个字节都没动
+        assert "/Game/Props/SM_Chair" in assets.assets
+        assert "/Game/Mats/M_Rock" in assets.assets
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_rename_asset_reports_missing_source_with_a_hint():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(backend, "rename_asset", {
+            "source": "/Game/Nope/Missing",
+            "destination": "/Game/Nope/Renamed",
+        })
+        assert payload["ok"] is False
+        assert "find_assets" in payload["error"], "错误信息要指向下一步动作，不能只说找不到"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_duplicate_asset_leaves_the_original_alone():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "duplicate_asset", {
+            "source": "/Game/Tex/T_Grid",
+            "destination": "/Game/Tex/T_Grid_Copy",
+        })
+        assert payload["ok"] is True, payload.get("error")
+        assert "/Game/Tex/T_Grid" in assets.assets
+        assert "/Game/Tex/T_Grid_Copy" in assets.assets
+        assert assets.assets["/Game/Tex/T_Grid_Copy"]["class"] == "Texture2D"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_delete_asset_defaults_to_dry_run_and_reports_what_would_go():
+    """资产删除同样默认预演。这是 Force Delete，不进撤销栈。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "delete_asset", {"assets": ["/Game/Tex/T_Grid"]})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["dry_run"] is True
+        assert result["would_delete"][0]["kind"] == "asset"
+        assert "/Game/Tex/T_Grid" in assets.assets, "预演阶段不能真删"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_delete_asset_really_deletes_when_dry_run_is_false():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "delete_asset", {
+            "assets": ["/Game/Tex/T_Grid"], "dry_run": False,
+        })
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["dry_run"] is False
+        assert "/Game/Tex/T_Grid" not in assets.assets
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_delete_asset_treats_a_directory_as_a_directory():
+    """传目录路径时应该报告里面有几个资产，而不是「资产不存在」。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    assets.dirs.add("/Game/Tex")
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "delete_asset", {"assets": ["/Game/Tex"]})
+        assert payload["ok"] is True, payload.get("error")
+        item = payload["result"]["would_delete"][0]
+        assert item["kind"] == "directory"
+        assert item["asset_count"] == 1
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_delete_asset_refuses_whole_batch_when_one_path_is_missing():
+    """一批里有一个找不到就整批拒绝。删一半留一半，调用方无法判断当前状态。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem()
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "delete_asset", {
+            "assets": ["/Game/Tex/T_Grid", "/Game/Nope/Nothing"],
+            "dry_run": False,
+        })
+        assert payload["ok"] is False
+        assert "/Game/Nope/Nothing" in payload["error"]
+        assert "/Game/Tex/T_Grid" in assets.assets, "整批拒绝时一个都不能删"
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_find_asset_referencers_warns_when_something_uses_the_asset():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    assets = fake_unreal._FakeAssetSubsystem(referencers={
+        "/Game/Mats/M_Rock": ["/Game/Props/SM_Chair", "/Game/Maps/Demo"],
+    })
+    fake_unreal.install(asset_subsystem=assets)
+    try:
+        payload = _run(backend, "find_asset_referencers", {"asset": "/Game/Mats/M_Rock"})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["referencer_count"] == 2
+        assert "引用" in result["note"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_find_asset_referencers_says_it_is_safe_when_nothing_uses_it():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(backend, "find_asset_referencers", {"asset": "/Game/Tex/T_Grid"})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["referencer_count"] == 0
+        assert "安全" in payload["result"]["note"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_get_asset_props_reads_the_size_through_blueprint_getters():
+    """贴图尺寸必须走 blueprint_get_size_*。
+
+    实测：UE 5.8 的 Texture2D 上 `get_editor_property("dimensions")` 会抛
+    `Failed to find property 'dimensions'`，只有 blueprint_get_size_x/y 拿得到。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(backend, "get_asset_props", {"asset": "/Game/Tex/T_Grid"})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["class"] == "Texture2D"
+        assert result["properties"]["size"] == [64, 64]
+        assert result["properties"]["srgb"] is True
+        # 桩只给了 srgb / compression_settings，其它贴图字段取不到应该进 errors
+        # 而不是让整个调用失败
+        assert "lod_group" in result["errors"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_get_asset_props_does_not_probe_material_fields_on_a_texture():
+    """要确认是按类分派的：贴图不该去读 blend_mode 这种材质字段，
+    否则 errors 里会堆一片噪音，真正有用的信息被埋掉。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install(asset_subsystem=fake_unreal._FakeAssetSubsystem())
+    try:
+        payload = _run(backend, "get_asset_props", {"asset": "/Game/Tex/T_Grid"})
+        errors = payload["result"]["errors"]
+        assert "blend_mode" not in errors, f"不该去读材质字段，errors={list(errors)}"
+        assert "two_sided" not in errors
     finally:
         fake_unreal.uninstall()

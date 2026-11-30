@@ -82,14 +82,29 @@ def _default_props() -> dict[str, dict]:
 
 
 def _default_assets() -> list[dict]:
-    """假资产表：带 class，因为 find_assets 的卖点就是让模型分得清类型。"""
+    """假资产表：带 class，因为 find_assets 的卖点就是让模型分得清类型。
+
+    路径刻意不带 ".AssetName" 后缀 —— 真实后端的 find_assets 返回的是
+    AssetData.package_name，形态就是这样。带后缀的写法仍然能查（does_asset_exist
+    两种都认），但工具吐出来的必须和真引擎长得一样，否则测试过了上线出错。
+    """
     return [
-        {"path": "/Game/StarterContent/Props/SM_Chair.SM_Chair", "class": "StaticMesh"},
-        {"path": "/Game/StarterContent/Props/SM_TableRound.SM_TableRound", "class": "StaticMesh"},
-        {"path": "/Game/StarterContent/Materials/M_Rock.M_Rock", "class": "Material"},
-        {"path": "/Game/StarterContent/Blueprints/BP_Light.BP_Light", "class": "Blueprint"},
-        {"path": "/Game/Textures/T_Grid.T_Grid", "class": "Texture2D"},
+        {"path": "/Game/StarterContent/Props/SM_Chair", "class": "StaticMesh"},
+        {"path": "/Game/StarterContent/Props/SM_TableRound", "class": "StaticMesh"},
+        {"path": "/Game/StarterContent/Materials/M_Rock", "class": "Material"},
+        {"path": "/Game/StarterContent/Blueprints/BP_Light", "class": "Blueprint"},
+        {"path": "/Game/Textures/T_Grid", "class": "Texture2D"},
     ]
+
+
+def _default_referencers() -> dict[str, list[str]]:
+    """假引用表：给 find_asset_referencers 一个非空样本，好让测试能验两条分支。"""
+    return {
+        "/Game/StarterContent/Materials/M_Rock": [
+            "/Game/StarterContent/Props/SM_Chair",
+            "/Game/Maps/DemoMap",
+        ],
+    }
 
 
 class MockBackend(Backend):
@@ -101,6 +116,7 @@ class MockBackend(Backend):
         self.level: list[dict] = copy.deepcopy(level or _default_level())
         self.fail_ops = fail_ops or set()
         self.assets: list[dict] = _default_assets()
+        self.asset_referencers: dict[str, list[str]] = _default_referencers()
         self.props: dict[str, dict] = _default_props()
         self.spawn_count = 0
         self.saved_count = 0
@@ -218,6 +234,94 @@ class MockBackend(Backend):
         # mock 里不真执行代码，只回显，避免测试期间产生副作用
         return {"stdout": "", "result": None,
                 "note": f"[mock] 收到 {len(code)} 字符代码，未执行"}
+
+    # ---- 资产操作 ----
+    def _find_asset(self, path: str) -> dict:
+        """按路径找唯一资产，语义必须与真实后端一致：找不到报错、不猜。"""
+        want = str(path or "").strip()
+        if not want:
+            raise BackendError("资产路径不能为空。请先用 find_assets 拿到真实路径。")
+        # 允许带 ".AssetName" 后缀，真实后端的 does_asset_exist 两种都认。
+        bare = want.split(".")[0]
+        exact = [a for a in self.assets if a["path"].split(".")[0] == bare]
+        if not exact:
+            raise BackendError(
+                f"资产不存在：{want}。请先用 find_assets 确认真实路径（不带 .AssetName 后缀）。")
+        return exact[0]
+
+    def _op_rename_asset(self, source: str = "", destination: str = "") -> dict:
+        item = self._find_asset(source)
+        dst = str(destination or "").strip()
+        if not dst:
+            raise BackendError("destination 不能为空。")
+        if any(a["path"] == dst for a in self.assets):
+            raise BackendError(f"目标已存在：{dst}。换个名字，或先删掉它。")
+        item["path"] = dst
+        return {"source": source, "destination": dst, "renamed": True,
+                "note": "[mock] 假资产表，只改了内存里的路径"}
+
+    def _op_duplicate_asset(self, source: str = "", destination: str = "") -> dict:
+        item = self._find_asset(source)
+        dst = str(destination or "").strip()
+        if not dst:
+            raise BackendError("destination 不能为空。")
+        if any(a["path"] == dst for a in self.assets):
+            raise BackendError(f"目标已存在：{dst}。duplicate 不会覆盖。")
+        self.assets.append({"path": dst, "class": item["class"]})
+        return {"source": source, "destination": dst, "duplicated": True,
+                "note": "[mock] 假资产表"}
+
+    def _op_delete_asset(self, assets: list[str] | None = None,
+                         dry_run: bool = True, recursive: bool = True) -> dict:
+        paths = [str(p) for p in (assets or [])]
+        if not paths:
+            raise BackendError("assets 不能为空。")
+        bare = lambda p: str(p).split(".")[0]  # noqa: E731
+        plan, missing = [], []
+        for p in paths:
+            key = bare(p)
+            hit = [a for a in self.assets if bare(a["path"]) == key]
+            if hit:
+                plan.append({"path": p, "kind": "asset"})
+                continue
+            children = [a for a in self.assets
+                        if bare(a["path"]).startswith(key.rstrip("/") + "/")]
+            if children:
+                plan.append({"path": p, "kind": "directory",
+                             "asset_count": len(children),
+                             "sample": [c["path"] for c in children[:5]]})
+                continue
+            missing.append(p)
+        if missing:
+            raise BackendError(
+                "以下路径既不是资产也不是目录，整批操作已取消：" + "、".join(missing))
+        if dry_run:
+            return {"dry_run": True, "count": len(plan), "would_delete": plan,
+                    "note": "[mock] 预演，什么都没删"}
+        done, failed = [], []
+        for item in plan:
+            if item["kind"] == "asset":
+                key = bare(item["path"])
+                self.assets = [a for a in self.assets if bare(a["path"]) != key]
+            else:
+                prefix = bare(item["path"]).rstrip("/") + "/"
+                self.assets = [a for a in self.assets
+                               if not bare(a["path"]).startswith(prefix)]
+            done.append(item["path"])
+        return {"dry_run": False, "deleted": done, "failed": failed,
+                "note": "[mock] 假资产表"}
+
+    def _op_find_asset_referencers(self, asset: str = "", load_assets: bool = False) -> dict:
+        self._find_asset(asset)
+        refs = list(self.asset_referencers.get(str(asset).split(".")[0], []))
+        return {"asset": asset, "referencer_count": len(refs),
+                "referencers": refs[:50], "truncated": len(refs) > 50,
+                "note": "[mock] 假引用表"}
+
+    def _op_get_asset_props(self, asset: str = "") -> dict:
+        item = self._find_asset(asset)
+        return {"properties": {"asset": item["path"], "class": item["class"]},
+                "note": "[mock] 假资产表"}
 
     # ---- 删除 / 复制 / 改名 ----
     def _op_delete_actors(self, labels: list[str] | None = None, dry_run: bool = True) -> dict:

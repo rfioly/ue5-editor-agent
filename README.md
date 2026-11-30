@@ -15,12 +15,18 @@ no C++ plugin to compile, no files dropped into your project, no `.uproject` edi
 DeepSeek / OpenAI / any OpenAI-compatible model, and exposes the same tool set as an **MCP server**
 so Claude Code / Cursor / Trae can drive the editor too.
 
-18 tools · 78 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+23 tools · 93 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
 
 Beyond spawning and moving actors, it can rename and duplicate them, read and write properties
 through dot paths (`light_component.intensity`), search assets with class filtering, save the
 level on demand, and move the editor viewport to a specific actor — always with an explicit
 `restore_viewport` to put the camera back. Destructive operations default to a dry run.
+
+It also works on assets, not just level actors: rename, duplicate and delete packages, inspect
+what an asset actually contains, and — critically — ask who references it before you touch it
+(`find_asset_referencers`). Asset paths are plain `/Game/...` package paths, no `.AssetName`
+suffix. Deletes are Force Deletes and do not go through the editor undo stack, so they default
+to a dry run too.
 
 | | |
 |---|---|
@@ -45,7 +51,7 @@ level on demand, and move the editor viewport to a specific actor — always wit
 | 引擎 | UE 5.8.2（正式发布版） |
 | 操作系统 | Windows 10 / 11 |
 | 通信通道 | Python Remote Execution（组播 `239.0.0.1:6766`） |
-| 验证状态 | 18 个工具全部对真实编辑器实测通过 |
+| 验证状态 | 23 个工具全部对真实编辑器实测通过 |
 
 ---
 
@@ -59,7 +65,7 @@ python -m ue5_agent.cli check          # 连真实编辑器，打印引擎/项�
 python run_demo_live.py                # 无 API Key 也能跑：agent 会真实修改当前关卡
 python run_demo_live.py --dry-run      # 只看剧本，不动编辑器
 python run_demo.py                     # 纯离线：假引擎 + 假模型，完全不碰 UE
-python tests\run_all.py                # 78 个测试用例，零依赖
+python tests\run_all.py                # 93 个测试用例，零依赖
 python eval\run_eval.py --self-test    # 跑分器自检，不需要 UE / API Key
 python eval\run_eval.py                # 对真引擎+真模型跑评测（需要 API Key）
 python -m ue5_agent.mcp_server         # 以 MCP server 方式启动（stdio）
@@ -180,7 +186,7 @@ python -m ue5_agent.cli check
 ┌──────────────────────────────┐
 │  Python agent 进程（客户端）   │
 │  ├── agent.py    核心循环     │  ← 发消息 → 收工具调用 → 执行 → 回灌 → 再发
-│  ├── tools.py   18 个工具     │  ← schema + 参数校验 + 结果裁剪
+│  ├── tools.py   23 个工具     │  ← schema + 参数校验 + 结果裁剪
 │  ├── llm.py      LLM 调用     │  ← OpenAI 兼容（DeepSeek/通义/GLM/Kimi/OpenAI）
 │  └── backends/   后端         │  ← remote_exec(真引擎) / mock(假引擎)
 └───────────────┬──────────────┘
@@ -259,7 +265,7 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 
 ---
 
-## 六、十八个工具
+## 六、二十三个工具
 
 | 工具 | 作用 | 备注 |
 |---|---|---|
@@ -273,6 +279,11 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 | `get_actor_props` | 读属性，支持 `light_component.intensity` 这种点路径 | 只读。逐条报错，一条坏路径不影响其余 |
 | `set_actor_props` | 写属性（点路径），写完回读 | 写操作。`applied` 是回读值，不是它以为写了什么 |
 | `find_assets` | 在 `/Game` 下搜资产，可按类过滤 | 只读。返回 path + class，另有类型统计 |
+| `get_asset_props` | 读资产属性，按资产类分派取字段 | 只读。贴图尺寸走 `blueprint_get_size_*`，见下节 |
+| `rename_asset` | 资产改名/移动包路径，写完回读磁盘 | 写操作。目标已存在直接拒绝 |
+| `duplicate_asset` | 复制资产到新路径 | 写操作。原资产不动 |
+| `delete_asset` | 删资产或目录 | **默认 dry_run**。Force Delete，不查引用、不进撤销栈 |
+| `find_asset_referencers` | 查谁引用了这个资产 | 只读。**改名或删除之前必须先调** |
 | `screenshot` | 从视口相机拍一张图，返回 PNG 路径 | 只读。见下节 |
 | `focus_viewport` | 把视口相机挪到某个 Actor 上 | **有副作用**，改的是用户正看的画面 |
 | `restore_viewport` | 把相机精确设回给定坐标 | 用来撤销 `focus_viewport` |
@@ -317,6 +328,39 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 当还原用——那会重新框一遍包围盒，落在哪算哪（实测把相机从 `[-200,0,92]` 甩到了
 `[-12600.91, -12600.0, -3264.58]`）。
 
+### 五个资产工具：为什么它们长成这样
+
+Actor 和资产是两套完全不同的东西。Actor 在关卡里、有 label、能 Ctrl+Z；
+资产是磁盘上的包，操作它不经过编辑器撤销栈，也**不会**自动修正引用。
+
+**`get_asset_props` 按资产类分派，不套全局字段表。** 第一版写的是「对任何资产
+挨个取 asset_import_data / dimensions / lod_group / base_material …」，
+真机跑下来贴图一片 MISSING、材质几乎全 MISSING——因为不同资产类根本没有共同字段。
+现在按类分派：贴图取 `size`（走 `blueprint_get_size_*`，`dimensions` 属性在 5.8
+不存在）、`srgb`、`compression_settings`、`lod_group` 等；材质取 `blend_mode`、
+`shading_model`、`opacity_mask_clip_value` 与四组参数值；网格取 LOD 与三角形数；
+蓝图取父类。未知类走兜底分支列出它自己声明的方法名。
+取不到的字段进 `errors`，不影响其余字段——这是有意的，资产类之间的字段差异本来就大。
+
+**`rename_asset` / `duplicate_asset` 写完回读磁盘。** 实测出现过
+`delete_asset()` 返回 `False` 但资产其实已经删掉的情况。所以这两个工具不拿返回值
+当结论，而是写完再 `does_asset_exist()` 双向校验（新路径存在 + 旧路径消失），
+不一致就报错。目标路径已存在时**直接拒绝**，不覆盖——覆盖会静默丢数据。
+
+**`delete_asset` 默认 `dry_run=True`，且整批要么全删要么全不删。** 它背后是
+Force Delete：不检查引用、会关掉资产编辑器、不进撤销栈。所以默认只返回
+`would_delete` 清单（资产给路径，目录给里头有几个资产 + 前 5 条样本）。
+一批里只要有一个路径找不到，整批拒绝——删一半留一半会让调用方无法判断当前状态。
+
+**`find_asset_referencers` 是前两个工具的前置。** 改名会让引用指向新路径，
+但只对**已被加载**的资产自动生效；没加载的蓝图/关卡里存的是旧路径。
+所以改名前先查一遍引用，note 会明确分两支：「没有其它资产引用它，改名或删除是安全的」
+或者「这些资产引用了它……删除会让它们变成空引用」。
+
+**路径一律不带 `.AssetName` 后缀。** `list_assets()` 返回带后缀的
+（`/Game/X/Copied.Copied`），`AssetData.package_name` 不带（`/Game/X/Copied`），
+工具对外统一用后者。内部比对前先 `split(".")[0]` 归一化，否则传进来的路径匹配不上。
+另外 Asset label 与资产路径是两回事，把 `DirectionalLight` 当路径传会被参数校验挡住。
 
 ### `screenshot`：让 agent 自己看结果
 
@@ -421,17 +465,22 @@ ToolCallAsyncResultString
 | `save_level` — `save_current_level()` 返回 True | 已对真实编辑器实测 |
 | `focus_viewport` / `restore_viewport` — 挪走后精确还原回 `[-200,0,92]` yaw=180 | 已对真实编辑器实测 |
 | `find_assets` — 310 条真实资产，带 class 与类型统计 | 已对真实编辑器实测 |
+| `get_asset_props` — 按类分派：贴图拿到 128×128 与枚举名，材质拿到 blend/shading model，World 走兜底 | 已对真实编辑器实测 |
+| `rename_asset` — 复制→改名→回读磁盘，返回 True 且旧路径已消失 | 已对真实编辑器实测 |
+| `duplicate_asset` — 把 `/Game/NewMap` 复制到临时目录，原资产不动 | 已对真实编辑器实测 |
+| `delete_asset` — dry_run 只报告、`dry_run:false` 真删，目录按目录处理 | 已对真实编辑器实测 |
+| `find_asset_referencers` — 有引用时报警、无引用时明确说安全 | 已对真实编辑器实测 |
 | `get_toolset_schema` — 拿到工具完整参数定义 | 已对真实编辑器实测 |
 | `call_toolset_tool` — 成功调用 ListSkills 并拿到返回值 | 已对真实编辑器实测 |
 | 同名 Actor 歧义检测 — 按预期报错且不改动场景 | 已对真实编辑器实测 |
 | agent 循环、防死循环、重复调用守卫 | 已实测（9 用例） |
-| 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（16 用例） |
-| 生成代码的语法 | 已实测（33 个样本全覆盖） |
+| 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（19 用例） |
+| 生成代码的语法 | 已实测（38 个样本全覆盖） |
 | 生成代码的**实际执行**（注入假 unreal 真跑一遍） | 已实测（能抓运行时错误，不只是语法错误） |
 | 哨兵结果解析（嵌套字典、字符串内花括号、转义引号、粘日志） | 已实测 |
 | MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（14 用例 + 真子进程验证） |
 
-合计 **78 个测试用例，零第三方依赖**。
+合计 **93 个测试用例，零第三方依赖**。
 
 ### 还剩什么没验
 
@@ -524,6 +573,35 @@ ToolCallAsyncResultString
     于是一个测试把 `Floor` 改名成「地板」之后，后面所有测试都找不到 `Floor` 了。
     必须 `copy.deepcopy`。
 
+17. **`get_editor_property("dimensions")` 在 Texture2D 上不存在**。5.8 实测会抛
+    `Failed to find property 'dimensions'`，唯一能拿到尺寸的是
+    `blueprint_get_size_x()` / `blueprint_get_size_y()`。同理 `get_size_x` /
+    `get_size_y` / `blueprint_get_texture_source` 全都没有。
+    所以 `get_asset_props` 现在是**按资产类分派**的：贴图、材质、网格、蓝图各取
+    自己那批字段，而不是对任何资产都硬套一张全局字段表——后者在真机上会得到一片
+    MISSING，看不出任何有用信息。
+
+18. **`rename_asset` 只接受两个参数**。传第三个会直接
+    `TypeError: rename_asset() takes at most 2 arguments (3 given)`。
+    另外 `find_asset_data()` 返回的 `asset_class` 对 World 资产是 `None`，
+    要判类得读 `asset_class_path.asset_name`。
+
+19. **`delete_asset()` 的返回值不能盲信**。实测出现过返回 `False` 但资产其实
+    已经删掉的情况，也出现过同一批里前一个返回 `False`、后一个返回 `True` 但两个都
+    真删了。所以 `rename_asset` / `duplicate_asset` 都在写完之后**回读磁盘**
+    （`does_asset_exist` 双向校验），而不是拿返回值当结果。
+
+20. **资产路径有两种形态**。`list_assets()` 返回的是带 `.AssetName` 后缀的
+    （`/Game/X/Copied.Copied`），而 `AssetData.package_name` 不带后缀
+    （`/Game/X/Copied`）。工具对外一律用**不带后缀**的形态，内部比对前先
+    `split(".")[0]` 归一化——否则传进去的路径永远匹配不上。
+
+21. **假引擎要照抄真引擎的怪形状，不能照抄「合理形状」**。`tests/fake_unreal.py` 的
+    假 Texture2D 原来给了个 `dimensions` 属性（因为听起来合理），于是离线上全过、
+    上真机立刻 `Failed to find property 'dimensions'`。桩里现在只有
+    `blueprint_get_size_x/y`，并且非 Texture 类调用会 `AttributeError`——
+    让模板在离线阶段就暴露对错误 API 的依赖。
+
 ---
 
 ## 九、文件清单
@@ -546,7 +624,7 @@ ue5-agent/
 │   ├── config.py                 配置
 │   ├── llm.py                    LLM 客户端（零依赖）+ ScriptedLLM（测试用假模型）
 │   ├── agent.py                  核心循环 + 守卫 + 轨迹记录
-│   ├── tools.py                  18 个工具 + 校验 + 裁剪
+│   ├── tools.py                  23 个工具 + 校验 + 裁剪
 │   ├── mcp_server.py             MCP 服务器（stdio），复用同一套工具
 │   ├── cli.py                    demo / check / once / chat
 │   └── backends/
@@ -557,8 +635,8 @@ ue5-agent/
     ├── run_all.py                零依赖测试运行器
     ├── fake_unreal.py            假 unreal 模块，用于离线真跑生成的代码
     ├── test_agent_loop.py        9 用例
-    ├── test_tools.py             16 用例
-    ├── test_remote_exec_backend.py  39 用例
+    ├── test_tools.py             19 用例
+    ├── test_remote_exec_backend.py  51 用例
     └── test_mcp_server.py        14 用例
 ```
 
