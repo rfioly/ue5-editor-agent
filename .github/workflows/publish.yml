@@ -1,0 +1,53 @@
+name: publish
+
+# Publishes to PyPI on every GitHub Release using Trusted Publishing (OIDC).
+# No API token is stored anywhere — GitHub exchanges a short-lived identity
+# token with PyPI at publish time. The "pypi" environment below must match the
+# pending publisher registered on PyPI, or the exchange is refused.
+#
+# PyPI side, once per project (Publishing → Add a new pending publisher):
+#   PyPI Project Name : ue5-editor-agent
+#   Owner             : rfioly
+#   Repository name   : ue5-editor-agent
+#   Workflow name     : publish.yml
+#   Environment name  : pypi
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish:
+    name: build and publish to PyPI
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      # Refuse to publish if the tag and the package version disagree. A release
+      # tagged v0.3.0 that ships 0.2.0 is unfixable on PyPI — the version number
+      # can never be reused.
+      - name: Check tag matches the packaged version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "pyproject version=$version tag=$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match packaged version v$version"
+            exit 1
+          fi
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
