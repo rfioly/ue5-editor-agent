@@ -229,6 +229,98 @@ _result = {"ok": True, "result": {
 }}
 """
 
+TPL_SCREENSHOT = """
+import unreal
+import os as _os
+
+_width = $width
+_height = $height
+_out_dir = $out_dir
+_file = $file_name
+_fov = $fov
+
+_sub = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+_actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+_world = _sub.get_editor_world()
+
+# 目录：给了就用给的，没给就落到 <项目>/Saved/Screenshots/ue5_agent/
+if _out_dir:
+    _dir = _out_dir
+else:
+    _dir = unreal.Paths.convert_relative_path_to_full(
+        unreal.Paths.project_saved_dir() + "Screenshots/ue5_agent")
+if not _os.path.isdir(_dir):
+    _os.makedirs(_dir)
+
+# 相机：优先用编辑器视口当前的视角，这样截到的就是"人正在看的那一屏"。
+# 视口 API 拿不到时退回场景包围盒中心，保证不会因为视口没聚焦就整个失败。
+_cam_source = "viewport"
+try:
+    _loc, _rot = _sub.get_level_viewport_camera_info()
+    if _loc is None or _rot is None:
+        raise ValueError("视口相机为空")
+except Exception:
+    _cam_source = "scene_bounds"
+    _xs, _ys, _zs = [], [], []
+    for _a in _actors.get_all_level_actors():
+        try:
+            _p = _a.get_actor_location()
+        except Exception:
+            continue
+        _xs.append(_p.x)
+        _ys.append(_p.y)
+        _zs.append(_p.z)
+    if not _xs:
+        raise ValueError("关卡里没有任何带位置的 Actor，无法确定取景范围")
+    _cx = (min(_xs) + max(_xs)) / 2.0
+    _cy = (min(_ys) + max(_ys)) / 2.0
+    _cz = (min(_zs) + max(_zs)) / 2.0
+    _span = max(max(_xs) - min(_xs), max(_ys) - min(_ys), max(_zs) - min(_zs))
+    _dist = max(600.0, _span * 0.75)
+    _loc = unreal.Vector(_cx + _dist, _cy + _dist * 0.8, _cz + _dist * 0.55)
+    _rot = unreal.MathLibrary.find_look_at_rotation(
+        _loc, unreal.Vector(_cx, _cy, _cz))
+
+# 渲染目标用 transient 对象，不写进关卡包 —— 截完即弃，不留垃圾资产。
+_rt = unreal.new_object(unreal.TextureRenderTarget2D)
+_rt.set_editor_property("size_x", _width)
+_rt.set_editor_property("size_y", _height)
+_rt.set_editor_property("render_target_format", unreal.TextureRenderTargetFormat.RTF_RGBA8)
+
+_cap = _actors.spawn_actor_from_class(unreal.SceneCapture2D, _loc, _rot)
+if _cap is None:
+    raise RuntimeError("生成 SceneCapture2D 失败")
+try:
+    _comp = _cap.get_editor_property("capture_component2d")
+    _comp.set_editor_property("texture_target", _rt)
+    # FINAL_COLOR_LDR 是"已经过色调映射的最终画面"，和人眼在视口里看到的一致；
+    # 用 SCENE_COLOR_HDR 会得到线性空间的原图，导出的 png 会整体发暗。
+    _comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+    _comp.set_editor_property("fov_angle", _fov)
+    _comp.capture_scene()
+    unreal.RenderingLibrary.export_render_target(_world, _rt, _dir, _file)
+finally:
+    # 无论成败都要把临时 Actor 删掉，否则每截一张图关卡里就多一个垃圾
+    _actors.destroy_actor(_cap)
+
+_path = _os.path.join(_dir, _file).replace("\\\\", "/")
+if not _os.path.exists(_path):
+    raise RuntimeError("导出后没找到文件：" + _path)
+_size = _os.path.getsize(_path)
+if _size <= 0:
+    raise RuntimeError("导出的图片是空文件：" + _path)
+_result = {"ok": True, "result": {
+    "path": _path,
+    "width": _width,
+    "height": _height,
+    "bytes": _size,
+    "camera_source": _cam_source,
+    "camera_location": [round(_loc.x, 2), round(_loc.y, 2), round(_loc.z, 2)],
+    "camera_rotation": [round(_rot.roll, 2), round(_rot.pitch, 2), round(_rot.yaw, 2)],
+    "level": _world.get_path_name() if _world else "",
+}}
+"""
+
 TPL_FIND_ASSETS = """
 import unreal
 _path = $path
@@ -419,6 +511,13 @@ class RemoteExecutionBackend(Backend):
             return render(TPL_SET_ACTOR_TRANSFORM,
                           actor_label=_s(kwargs.get("actor_label") or ""),
                           location=vec("location"), rotation=vec("rotation"), scale=vec("scale"))
+        if op == "screenshot":
+            return render(TPL_SCREENSHOT,
+                          width=int(kwargs.get("width") or 800),
+                          height=int(kwargs.get("height") or 450),
+                          out_dir=_s(kwargs.get("output_dir") or ""),
+                          file_name=_s(kwargs.get("file_name") or "ue5_agent_viewport.png"),
+                          fov=float(kwargs.get("fov") or 90.0))
         if op == "find_assets":
             return render(TPL_FIND_ASSETS,
                           path=_s(kwargs.get("path") or "/Game"),

@@ -259,14 +259,14 @@ def discover(group: str = MULTICAST_GROUP, port: int = MULTICAST_PORT,
         finally:
             sock.close()
         if round_replies:
-            print(f"   ✓ 收到 {len(round_replies)} 个应答")
+            print(f"   [ok] 收到 {len(round_replies)} 个应答")
             replies = round_replies
             break
         print("   无应答")
 
     print()
     if not replies:
-        print("没有收到任何应答 ✗")
+        print("没有收到任何应答 [x]")
         print()
         print("按顺序排查：")
         print("  1. 编辑器在跑吗？")
@@ -279,7 +279,7 @@ def discover(group: str = MULTICAST_GROUP, port: int = MULTICAST_PORT,
         print("  5. 关掉 VPN / 虚拟机虚拟网卡，它们会抢走组播")
         return []
 
-    print(f"发现 {len(replies)} 个应答 ✓")
+    print(f"发现 {len(replies)} 个应答 [ok]")
     for index, reply in enumerate(replies, 1):
         print()
         print(f"--- 应答 {index}  来自 {reply['from']} ---")
@@ -492,7 +492,7 @@ class EditorSession:
                 "或 open_connection 没送到（检查组播配置）。"
             ) from exc
         self.conn.settimeout(120.0)
-        self._log(f"  ✓ 编辑器已连入，来自 {addr[0]}:{addr[1]}")
+        self._log(f"  [ok] 编辑器已连入，来自 {addr[0]}:{addr[1]}")
         return self.node
 
     def close(self) -> None:

@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 9, f"工具数量应为 9，实际 {len(schemas)}"
+    assert len(schemas) == 10, f"工具数量应为 10，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]
@@ -132,3 +132,50 @@ def test_backend_error_type_is_raised_by_mock_for_unknown_op():
         assert "不支持的操作" in str(exc)
     else:
         raise AssertionError("未知操作应当抛 BackendError")
+
+
+# ---- screenshot ----
+
+def test_screenshot_writes_a_real_readable_png():
+    """截图工具最关键的性质是「路径指向的文件真的存在、非空、是 PNG」。
+
+    模型拿到路径后可能会直接向用户断言「我看到画面了」。如果路径是假的或文件
+    是 0 字节，这个断言就是空头承诺。所以这里真去检查 PNG 魔数。
+    """
+    import json
+    import os
+    import tempfile
+
+    directory = tempfile.mkdtemp(prefix="ue5_shot_test_")
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "screenshot",
+                            {"width": 320, "height": 180, "output_dir": directory})
+
+    assert ok is True, text
+    payload = json.loads(text)
+    path = payload["path"]
+    assert os.path.isfile(path), f"返回的路径不存在：{path}"
+    assert payload["bytes"] == os.path.getsize(path)
+    assert payload["width"] == 320 and payload["height"] == 180
+    with open(path, "rb") as handle:
+        assert handle.read(8) == b"\x89PNG\r\n\x1a\n", "写出来的不是合法 PNG"
+    assert "占位图" in payload["note"], "mock 必须诚实说明这是占位图，别让人以为真渲染了"
+
+
+def test_screenshot_rejects_absurd_dimensions():
+    tools = build_tools(MockBackend())
+    ok, text = execute_tool(tools, "screenshot", {"width": 8, "height": 8})
+    assert ok is False
+    assert "width" in text and "height" in text
+
+    ok, text = execute_tool(tools, "screenshot", {"fov": 400})
+    assert ok is False
+    assert "fov" in text
+
+
+def test_screenshot_schema_documents_the_ui_limitation():
+    """description 必须写明「不含 Slate UI」，否则模型会以为截到了面板。"""
+    tools = build_tools(MockBackend())
+    description = tools["screenshot"].description
+    assert "Slate" in description
+    assert "删除" in description, "要说明临时 Actor 会被清理，否则用户不敢用"

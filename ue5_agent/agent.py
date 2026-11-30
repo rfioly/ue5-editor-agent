@@ -155,7 +155,7 @@ class Agent:
                         result_text=text,
                     )
                 )
-                self._log(("✓ " if ok else " ") + f"{call['name']} -> {_short(text, 300)}")
+                self._log(("[ok] " if ok else "     ") + f"{call['name']} -> {_short(text, 300)}")
                 messages.append(_tool_message(call["id"], text))
 
         reason = f"达到最大步数 {self.max_steps}，任务可能未完成"

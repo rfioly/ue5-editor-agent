@@ -33,6 +33,9 @@ SAMPLE_CALLS = [
     ("set_actor_transform", {"actor_label": "LampA", "location": [0, 0, 100]}),
     ("set_actor_transform", {"actor_label": "LampA", "rotation": [0, 0, 0], "scale": [2, 2, 2]}),
     ("find_assets", {"path": "/Game", "name_contains": "Chair", "limit": 10}),
+    ("screenshot", {}),
+    ("screenshot", {"width": 320, "height": 180, "fov": 60.0,
+                    "output_dir": "C:/Temp/截图 目录", "file_name": "带 空格.png"}),
     ("run_python", {"code": "import unreal\nprint('x')\n"}),
     ("run_python", {"code": 'print({"a": 1})\nprint("带\\"引号\\"的")'}),
     ("list_toolsets", {}),
@@ -71,7 +74,8 @@ def test_generated_body_has_no_template_escape_leftovers():
         body = backend._build_body(op, kwargs)
         assert "{{" not in body, f"{op} 生成的代码里出现 '{{'，模板转义有误"
         for placeholder in ("$class_filter", "$name_contains", "$class_name",
-                            "$actor_label", "$toolset_name", "$tool_name", "$code"):
+                            "$actor_label", "$toolset_name", "$tool_name", "$code",
+                            "$width", "$height", "$out_dir", "$file_name", "$fov"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -375,3 +379,67 @@ def test_bad_arguments_type_is_rejected():
     })
     assert ok is False
     assert "对象" in text or "字典" in text
+
+
+# ---- screenshot ----
+
+def test_screenshot_body_reports_viewport_camera_and_cleans_up():
+    """截图模板必须：(1) 用视口相机取景；(2) 返回真实落盘路径；(3) 把临时 Actor 删掉。
+
+    第 (3) 条是硬要求。这个工具每次调用都会 spawn 一个 SceneCapture2D，
+    如果 finally 里的 destroy 漏了，用户截十张图关卡里就多十个垃圾 Actor，
+    而且还会被存进关卡文件。所以这里直接数 Actor 数量做前后比对。
+    """
+    import io
+    import contextlib
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    actor_sub = module.get_editor_subsystem(module.EditorActorSubsystem)
+    before = len(actor_sub.get_all_level_actors())
+    try:
+        body = backend._build_body("screenshot", {"width": 160, "height": 90})
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            exec(compile(body, "<screenshot>", "exec"), {"__name__": "__test__"})
+        payload = RemoteExecutionBackend._extract_payload(
+            [{"type": "Info", "output": buffer.getvalue()}]
+        )
+    finally:
+        fake_unreal.uninstall()
+
+    assert payload is not None, f"没有产生哨兵结果：{buffer.getvalue()[:300]!r}"
+    assert payload["ok"] is True, payload.get("error")
+    result = payload["result"]
+    assert result["camera_source"] == "viewport"
+    assert result["width"] == 160 and result["height"] == 90
+    assert result["bytes"] > 0
+    assert result["path"].endswith(".png")
+    assert len(actor_sub.get_all_level_actors()) == before, "临时 SceneCapture2D 没被清理"
+
+
+def test_screenshot_falls_back_to_scene_bounds_when_viewport_is_unavailable():
+    """视口相机拿不到时（比如编辑器窗口没聚焦）不能用崩溃收场，要退回场景包围盒。"""
+    import io
+    import contextlib
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    editor_sub = fake_unreal._UnrealEditorSubsystem()
+    editor_sub.viewport_camera = None
+    module = fake_unreal.install(editor_subsystem=editor_sub)
+    try:
+        body = backend._build_body("screenshot", {"width": 160, "height": 90})
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            exec(compile(body, "<screenshot>", "exec"), {"__name__": "__test__"})
+        payload = RemoteExecutionBackend._extract_payload(
+            [{"type": "Info", "output": buffer.getvalue()}]
+        )
+    finally:
+        fake_unreal.uninstall()
+
+    assert payload is not None, f"没有产生哨兵结果：{buffer.getvalue()[:300]!r}"
+    assert payload["ok"] is True, payload.get("error")
+    assert payload["result"]["camera_source"] == "scene_bounds"

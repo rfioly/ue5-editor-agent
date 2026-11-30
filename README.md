@@ -1,7 +1,32 @@
-# UE5 编辑器 Agent
+# UE5 Editor Agent
+
+[![ci](https://github.com/rfioly/ue5-editor-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/rfioly/ue5-editor-agent/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
+**Drive the Unreal Engine 5 editor from an LLM agent — zero-install, no C++ plugin.**
+
+An AI agent that operates the UE5 editor in natural language. Tell it *"add a point light at
+(500, 0, 300) and show me what it looks like"* and it actually does it inside the running editor,
+then takes a screenshot so it can verify the result itself.
+
+It talks to the editor over Epic's built-in **Python Remote Execution** channel, which means:
+no C++ plugin to compile, no files dropped into your project, no `.uproject` edits. Works with
+DeepSeek / OpenAI / any OpenAI-compatible model, and exposes the same tool set as an **MCP server**
+so Claude Code / Cursor / Trae can drive the editor too.
+
+10 tools · 62 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+
+| | |
+|---|---|
+| ![viewport screenshot taken by the agent](docs/screenshot.png) | **The agent can see.**<br>`screenshot` spawns a temporary `SceneCapture2D` at your current viewport camera, renders to a transient `TextureRenderTarget2D` (never saved into the level), exports a PNG, then deletes the actor. No Slate UI, no leftover actors, no dirty packages. |
+
+---
+
+## 中文说明
 
 用自然语言操作 Unreal Engine 5 编辑器的 AI agent。输入「在场景里加一盏灯，放到 (500,0,300)」
-这类指令，agent 会在编辑器里真实执行，而不是给出操作说明。
+这类指令，agent 会在编辑器里真实执行，而不是给出操作说明；需要确认结果时它会自己截一张图来看。
 
 已在真实 UE 5.8.2 + Windows 上验证，走 Epic 官方内置的 Python Remote Execution 通道 ——
 不需要写 C++ 插件，不需要往 UE 项目里放任何文件。
@@ -13,9 +38,9 @@
 | 项 | 值 |
 |---|---|
 | 引擎 | UE 5.8.2（正式发布版） |
-| 操作系统 | Windows 11 |
+| 操作系统 | Windows 10 / 11 |
 | 通信通道 | Python Remote Execution（组播 `239.0.0.1:6766`） |
-| 验证状态 | 9 个操作全部对真实编辑器实测通过 |
+| 验证状态 | 10 个工具全部对真实编辑器实测通过 |
 
 ---
 
@@ -24,11 +49,12 @@
 ```powershell
 # 在项目根目录下执行
 
+pip install -e .                        # 可选：装成 ue5-agent 命令
 python -m ue5_agent.cli check          # 连真实编辑器，打印引擎/项目/关卡信息
 python run_demo_live.py                # 无 API Key 也能跑：agent 会真实修改当前关卡
 python run_demo_live.py --dry-run      # 只看剧本，不动编辑器
 python run_demo.py                     # 纯离线：假引擎 + 假模型，完全不碰 UE
-python tests\run_all.py                # 57 个测试用例，零依赖
+python tests\run_all.py                # 62 个测试用例，零依赖
 python eval\run_eval.py --self-test    # 跑分器自检，不需要 UE / API Key
 python eval\run_eval.py                # 对真引擎+真模型跑评测（需要 API Key）
 python -m ue5_agent.mcp_server         # 以 MCP server 方式启动（stdio）
@@ -133,7 +159,7 @@ python -m ue5_agent.cli check
 期望输出（项目名、关卡名、Actor 数会因项目而异）：
 
 ```
-连接成功 ✓
+连接成功 [ok]
   engine_version: 5.8.2-56702186+++UE5+Release-5.8
   project_name: <当前项目名>
   current_level: <当前关卡路径>
@@ -149,7 +175,7 @@ python -m ue5_agent.cli check
 ┌──────────────────────────────┐
 │  Python agent 进程（客户端）   │
 │  ├── agent.py    核心循环     │  ← 发消息 → 收工具调用 → 执行 → 回灌 → 再发
-│  ├── tools.py    9 个工具     │  ← schema + 参数校验 + 结果裁剪
+│  ├── tools.py   10 个工具     │  ← schema + 参数校验 + 结果裁剪
 │  ├── llm.py      LLM 调用     │  ← OpenAI 兼容（DeepSeek/通义/GLM/Kimi/OpenAI）
 │  └── backends/   后端         │  ← remote_exec(真引擎) / mock(假引擎)
 └───────────────┬──────────────┘
@@ -228,7 +254,7 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 
 ---
 
-## 六、九个工具
+## 六、十个工具
 
 | 工具 | 作用 | 备注 |
 |---|---|---|
@@ -237,10 +263,65 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 | `spawn_actor` | 生成 Actor（类名 + 位置 + 旋转 + 命名） | 写操作，可 Ctrl+Z |
 | `set_actor_transform` | 改位置/旋转/缩放 | 写操作 |
 | `find_assets` | 在 `/Game` 下搜资产 | 只读。找的是资产不是关卡对象 |
+| `screenshot` | 从视口相机拍一张图，返回 PNG 路径 | 只读。见下节 |
 | `run_python` | 编辑器内执行任意 Python | **兜底** |
 | `list_toolsets` | 列出 ToolsetRegistry 里注册了哪些能力集合 | 只读 |
 | `get_toolset_schema` | 取某个 toolset 的完整参数 schema | 只读 |
 | `call_toolset_tool` | 调用 ToolsetRegistry 里的工具 | 写操作视具体工具而定 |
+
+### `screenshot`：让 agent 自己看结果
+
+这是本项目最实用的一件事。没有它，agent 只能靠 `list_actors` 返回值来判断「我改对了」——
+但返回值是它自己刚写进去的，等于自问自答。有了截图，它能把「我说改好了」换成「我看了，改好了」。
+
+![the agent took this itself](docs/screenshot.png)
+
+实现上有几个坑值得记：
+
+**为什么不走 `unreal.AutomationLibrary`。** 直觉上 `take_high_res_screenshot()` 是正解，
+但它是**自动化测试框架**的一部分：返回一个 `AutomationEditorTask`，必须由测试框架去 tick 才完成。
+在 Remote Execution 里调用它，函数立刻返回 `True`、堆里躺着一个永远不完成的 task，
+**控制台不报错、磁盘上不出文件**。`HighResShot` 控制台命令同理（非 PIE 的编辑器视口没有
+PlayerController 可路由）。这条路我实测证伪过，不要在它上面浪费时间。
+
+**实际用的流程**（纯 Python，不依赖 automation 框架、不依赖 PIE）：
+
+```python
+rt = unreal.new_object(unreal.TextureRenderTarget2D)   # transient，不进关卡包
+rt.set_editor_property("size_x", 960)
+rt.set_editor_property("size_y", 540)
+rt.set_editor_property("render_target_format", unreal.TextureRenderTargetFormat.RTF_RGBA8)
+
+loc, rot = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_level_viewport_camera_info()
+cap = actors.spawn_actor_from_class(unreal.SceneCapture2D, loc, rot)
+try:
+    comp = cap.get_editor_property("capture_component2d")
+    comp.set_editor_property("texture_target", rt)
+    comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+    comp.capture_scene()
+    unreal.RenderingLibrary.export_render_target(world, rt, out_dir, "shot.png")
+finally:
+    actors.destroy_actor(cap)      # 必须删，否则每截一张图关卡里就多一个垃圾
+```
+
+三个关键细节：
+
+1. **`new_object` 造出来的 RenderTarget 是 1×1**，而且没有 `resize_target` / `init_auto_format`。
+   只能用 `set_editor_property("size_x"/"size_y")` 设尺寸。
+2. **必须 `spawn_actor_from_class` 一个真的 `SceneCapture2D`**。直接 `new_object(SceneCaptureComponent2D)`
+   也能建出来，但它没有 `register_component`，`capture_scene()` 不报错、导出的是**纯白图**。
+3. **`capture_source` 要选 `SCS_FINAL_COLOR_LDR`**。选 `SCS_SCENE_COLOR_HDR` 拿到的是线性空间原图，
+   导出的 PNG 会整体发暗，和人眼在视口里看到的对不上。
+
+`get_level_viewport_camera_info()` 是唯一能拿到「用户正在看的那一屏」的入口；拿不到时
+（编辑器窗口没聚焦等）会退回场景包围盒自动取景，不会整个失败。返回值里带 `camera_source`
+字段，一眼能看出这次用的是哪种。
+
+**能力的边界**：截的是场景渲染，**不含 Slate UI**（看不到面板、菜单、Content Browser）。
+想要带界面的话得走操作系统的窗口截图，那是另一条路。
+
+看画面请自己打开返回的路径——工具**不会**把图像读进上下文。这既是省 token，也是刻意的：
+「看图」应该由使用者（人或一个多模态模型）决定，而不是工具偷偷替你做。
 
 ### 关于 ToolsetRegistry 的真实情况
 
@@ -282,24 +363,25 @@ ToolCallAsyncResultString
 | `get_editor_state` / `list_actors` / `find_assets` / `run_python` / `list_toolsets` | 已对真实编辑器实测 |
 | `spawn_actor` — 真实生成 PointLight，关卡 Actor 数 +1 | 已对真实编辑器实测 |
 | `set_actor_transform` — 真实把 Actor 移到新坐标 | 已对真实编辑器实测 |
+| `screenshot` — 从视口相机拍出 960×540 PNG，临时 Actor 清理干净 | 已对真实编辑器实测 |
 | `get_toolset_schema` — 拿到工具完整参数定义 | 已对真实编辑器实测 |
 | `call_toolset_tool` — 成功调用 ListSkills 并拿到返回值 | 已对真实编辑器实测 |
 | 同名 Actor 歧义检测 — 按预期报错且不改动场景 | 已对真实编辑器实测 |
 | agent 循环、防死循环、重复调用守卫 | 已实测（9 用例） |
-| 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（13 用例） |
-| 生成代码的语法 | 已实测（14 个样本全覆盖） |
+| 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（16 用例） |
+| 生成代码的语法 | 已实测（16 个样本全覆盖） |
 | 生成代码的**实际执行**（注入假 unreal 真跑一遍） | 已实测（能抓运行时错误，不只是语法错误） |
 | 哨兵结果解析（嵌套字典、字符串内花括号、转义引号、粘日志） | 已实测 |
-| MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（15 用例 + 真子进程验证） |
+| MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（14 用例 + 真子进程验证） |
 
-合计 **57 个测试用例，零第三方依赖**。
+合计 **62 个测试用例，零第三方依赖**。
 
 ### 还剩什么没验
 
-- **截图能力**：没有做视口截图，所以「改得对不对」目前只能靠数值核对，没法用眼睛确认。
-  加一个 `screenshot` 工具会很有用（`unreal.AutomationLibrary.take_high_res_screenshot` 之类）。
 - **多编辑器场景**：同时开两个编辑器时目前取第一个发现的节点，尚未做按项目名筛选。
 - **长耗时操作**：大资产导入这类跑几十秒的操作没测过超时边界。
+- **截图只截过一个关卡**：不同项目的地形尺度、视口相机可用性没遍历过；
+  自动取景的兜底路径在超大场景里可能取到很远的机位。
 
 ---
 
@@ -342,6 +424,17 @@ ToolCallAsyncResultString
    而按 label 查找取第一个匹配 —— 这会静默改到错的 Actor 上，属于最难排查的错误类型。
    现在 `set_actor_transform` 检测到多个匹配会**直接报错并列出各自位置**，不做猜测。
 
+9. **Windows 中文控制台会让带 ✓ / ✗ 的 `print` 直接崩**。默认代码页 GBK 编不出
+   `U+2713` / `U+2717`，`print("连接成功 ✓")` 抛 `UnicodeEncodeError`，
+   而且崩的位置往往在「连接已经成功、正要报喜」那一行，看起来像连不上。
+   现在所有控制台输出只用 ASCII 标记（`[ok]` / `[x]`），源码里也不再出现这两个字符。
+
+10. **`unreal.AutomationLibrary` 的截图 API 在远程执行里是空头承诺**。
+    `take_high_res_screenshot()` 返回真值、返回一个 `AutomationEditorTask`，
+    但它要自动化测试框架去 tick 才完成；`HighResShot` 控制台命令也是静默无效。
+    两条路都是「不报错、不出文件」，很容易误以为是自己路径写错了。
+    截图最终走的是 `SceneCapture2D` + transient RenderTarget（见第六节）。
+
 ---
 
 ## 九、文件清单
@@ -349,7 +442,11 @@ ToolCallAsyncResultString
 ```
 ue5-agent/
 ├── README.md                     本文件
+├── LICENSE                       Apache-2.0
+├── pyproject.toml                打包 / 入口点（ue5-agent 命令）
 ├── .env.example                  配置模板
+├── .github/workflows/ci.yml      CI：win+linux × py3.9/3.11/3.13
+├── docs/screenshot.png           README 配图（agent 自己拍的）
 ├── run_demo.py                   离线演示入口
 ├── run_demo_live.py              无 API Key 也能对真引擎演示完整闭环
 ├── ue5_remote.py                 UE 官方 Remote Execution 客户端（发现 + TCP 命令通道）
@@ -360,7 +457,7 @@ ue5-agent/
 │   ├── config.py                 配置
 │   ├── llm.py                    LLM 客户端（零依赖）+ ScriptedLLM（测试用假模型）
 │   ├── agent.py                  核心循环 + 守卫 + 轨迹记录
-│   ├── tools.py                  9 个工具 + 校验 + 裁剪
+│   ├── tools.py                  10 个工具 + 校验 + 裁剪
 │   ├── mcp_server.py             MCP 服务器（stdio），复用同一套工具
 │   ├── cli.py                    demo / check / once / chat
 │   └── backends/
@@ -371,9 +468,9 @@ ue5-agent/
     ├── run_all.py                零依赖测试运行器
     ├── fake_unreal.py            假 unreal 模块，用于离线真跑生成的代码
     ├── test_agent_loop.py        9 用例
-    ├── test_tools.py             13 用例
-    ├── test_remote_exec_backend.py  20 用例
-    └── test_mcp_server.py        15 用例
+    ├── test_tools.py             16 用例
+    ├── test_remote_exec_backend.py  23 用例
+    └── test_mcp_server.py        14 用例
 ```
 
 零第三方依赖（连 `requests` 都没用，全程标准库）。装了 pytest 也能直接 `pytest tests/`。
@@ -393,3 +490,25 @@ ue5-agent/
 4. **会话复用**。现在每次 `once` 都重新发现+连接。加个常驻服务可以省掉这部分开销。
 5. **多编辑器选择**。目前取第一个发现的节点；同时开多个编辑器时需要按项目名筛选
    （pong 的 `data.project_name` 已经有了）。
+6. **截图接多模态模型**。现在 `screenshot` 只返回路径，把图喂给 VLM 这一步交给调用方。
+   内置一个「截图 → 发给视觉模型 → 回答画面里有什么」的回路，能覆盖更多验证场景。
+
+---
+
+## 十一、与已有方案的位置
+
+UE5 的 AI 工具链这两年冒出来不少，这里说清楚本项目和它们的关系，省得你重复调研：
+
+| 方案 | 通道 | 要装插件吗 | 备注 |
+|---|---|---|---|
+| Epic 官方 Unreal MCP（UE 5.8 内置） | HTTP + SSE `127.0.0.1:8000/mcp` | 要（勾 `ModelContextProtocol` 插件） | 官方维护，但成熟度还在早期，5.8.x 有已知的崩编辑器 / 静默丢数据问题 |
+| 多数社区 MCP（如 `chongdashu/unreal-mcp`、`ChiR24/Unreal_mcp`） | C++ 插件 + Python 桥 | 要编译 | 功能最全，star 最多；代价是每个项目都要装编译好的插件 |
+| **本项目** | **Python Remote Execution（UE 内置）** | **不用** | 零侵入：不改 `.uproject`、不放文件、不编译 |
+
+「不用装插件」不等于「更强」——它换来的是**上手成本几乎为零**和**不污染项目**，
+代价是没有插件能提供的深度接口（比如直接改蓝图图表的节点连线）。
+需要那些能力时 `run_python` 兜底，或者去用插件类方案。
+
+同一通道上曾经有个 `runreal/unreal-mcp`（MIT），2025 年 6 月之后就没再更新，
+issue 也没人接。本项目的定位是把这条通道维护下去，并且补上它没有的截图闭环。
+

@@ -163,6 +163,32 @@ def _tool_call_toolset_tool(backend: Backend, toolset_name: str, tool_name: str,
                         tool_name=str(tool_name).strip(), arguments=arguments or {})
 
 
+def _tool_screenshot(
+    backend: Backend,
+    width: int = 800,
+    height: int = 450,
+    output_dir: str = "",
+    file_name: str = "",
+    fov: float = 90.0,
+) -> dict:
+    width = int(width)
+    height = int(height)
+    if width < 64 or height < 64:
+        raise ValueError("width / height 不能小于 64，太小了什么也看不清。常用 800x450 或 1280x720。")
+    if width > 3840 or height > 3840:
+        raise ValueError("width / height 不能大于 3840，再大导出会很慢且文件巨大。")
+    if not (10.0 <= float(fov) <= 170.0):
+        raise ValueError("fov 必须在 10 到 170 度之间，常用 90。")
+    return backend.call(
+        "screenshot",
+        width=width,
+        height=height,
+        output_dir=str(output_dir or ""),
+        file_name=str(file_name or "ue5_agent_viewport.png"),
+        fov=float(fov),
+    )
+
+
 def build_tools(backend: Backend) -> dict[str, Tool]:
     """把后端绑定到工具定义上，返回 name -> Tool 的注册表。"""
 
@@ -247,6 +273,36 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 "required": ["actor_label"],
             },
             run=bind(_tool_set_actor_transform),
+        ),
+        Tool(
+            name="screenshot",
+            description=(
+                "从编辑器当前视口相机的位置拍一张场景截图，写到磁盘并返回图片的绝对路径。"
+                "当你需要『亲眼确认』自己刚才的改动是否生效时（放了灯是不是变亮了、Actor 位置对不对、"
+                "材质是不是真的换上了），用这个工具，而不是凭想象向用户断言结果。"
+                "返回的是文件路径，不会把图像内容读进来——需要看画面就打开这个路径。"
+                "相机默认跟编辑器视口一致，所以用户正在看的那一屏就是截到的那一屏；"
+                "想看别的角度，先用 run_python 调 set_level_viewport_camera_info 挪相机再截。"
+                "注意：这是编辑器视口的场景渲染，**不含 Slate UI**（看不到面板、菜单、Content Browser）。"
+                "截图期间会临时生成一个 SceneCapture2D，截完立即删除，不会残留在关卡里，也不会弄脏关卡。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "width": {"type": "integer", "description": "图片宽度像素，默认 800，范围 64–3840。"},
+                    "height": {"type": "integer", "description": "图片高度像素，默认 450，范围 64–3840。"},
+                    "output_dir": {
+                        "type": "string",
+                        "description": "保存目录的绝对路径。省略则存到 <项目>/Saved/Screenshots/ue5_agent/。",
+                    },
+                    "file_name": {
+                        "type": "string",
+                        "description": "文件名（含 .png）。省略则用 ue5_agent_viewport.png，会覆盖同名旧文件。",
+                    },
+                    "fov": {"type": "number", "description": "相机水平视场角（度），默认 90，范围 10–170。"},
+                },
+            },
+            run=bind(_tool_screenshot),
         ),
         Tool(
             name="find_assets",

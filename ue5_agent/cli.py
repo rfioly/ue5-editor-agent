@@ -66,7 +66,7 @@ def _run_demo(cfg: Config) -> int:
     ok = backend.actor_labels() == expected
     print(f"\n后端状态校验：level = {backend.actor_labels()}")
     print(f"期望          ：level = {expected}")
-    print("结果：" + ("通过 ✓" if ok else "失败 "))
+    print("结果：" + ("通过 [ok]" if ok else "失败 [x]"))
     return 0 if ok else 1
 
 
@@ -78,17 +78,17 @@ def _run_check(cfg: Config) -> int:
     try:
         backend = make_backend(cfg)
     except ValueError as exc:
-        print(f"失败 ✗\n{exc}")
+        print(f"失败 [x]\n{exc}")
         return 1
     try:
         state = backend.health()
     except Exception as exc:  # noqa: BLE001
-        print(f"失败 ✗\n{exc}")
+        print(f"失败 [x]\n{exc}")
         return 1
     finally:
         if hasattr(backend, "close"):
             backend.close()
-    print("连接成功 ✓")
+    print("连接成功 [ok]")
     for key, value in state.items():
         print(f"  {key}: {value}")
     return 0
@@ -122,10 +122,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_once = sub.add_parser("once", help="执行单条任务")
     p_once.add_argument("task", help="自然语言任务描述")
-    p_once.add_argument("--backend", choices=["bridge", "mock"], help="临时覆盖后端类型")
+    p_once.add_argument("--backend", choices=["remote_exec", "mock"], help="临时覆盖后端类型")
 
     p_chat = sub.add_parser("chat", help="交互模式")
-    p_chat.add_argument("--backend", choices=["bridge", "mock"], help="临时覆盖后端类型")
+    p_chat.add_argument("--backend", choices=["remote_exec", "mock"], help="临时覆盖后端类型")
 
     args = parser.parse_args(argv)
     cfg = Config.from_env(backend=getattr(args, "backend", None))

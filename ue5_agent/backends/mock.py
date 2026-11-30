@@ -2,16 +2,47 @@
 
 它实现的操作与真实桥接完全一致，所以：
 - 现在就能验证 agent 循环、工具层、多步任务、错误处理是否正确；
-- 装了 UE5 之后，只需把 backend 从 mock 换成 bridge，上层代码零改动。
+- 装了 UE5 之后，只需把 backend 从 mock 换成 remote_exec，上层代码零改动。
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import os
+import struct
+import tempfile
+import zlib
 from typing import Any
 
 from .base import Backend, BackendError
+
+
+def _write_gradient_png(path: str, width: int, height: int) -> None:
+    """用标准库手写一张 RGB 渐变 PNG。
+
+    只为离线演示和测试服务：让「截图工具返回了一个真实存在的图片」这件事
+    在没有引擎的机器上也能端到端验证。用 zlib + struct 手搓，避免引入 Pillow。
+    """
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # 每行的 filter type：0 = None
+        for x in range(width):
+            raw.append((x * 255) // max(1, width - 1))
+            raw.append((y * 255) // max(1, height - 1))
+            raw.append(140)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", header)
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as handle:
+        handle.write(png)
 
 
 def _default_level() -> list[dict]:
@@ -119,6 +150,37 @@ class MockBackend(Backend):
         # mock 里不真执行代码，只回显，避免测试期间产生副作用
         return {"stdout": "", "result": None,
                 "note": f"[mock] 收到 {len(code)} 字符代码，未执行"}
+
+    def _op_screenshot(self, width: int = 800, height: int = 450,
+                       output_dir: str = "", file_name: str = "ue5_agent_viewport.png",
+                       fov: float = 90.0) -> dict:
+        """真的写出一张 PNG，但画面是程序生成的渐变，不是引擎渲染。
+
+        这么做而不是返回假路径，是为了让「拿到路径 → 打开文件」这一段在离线
+        状态下也是真的可验证的：路径存在、字节数非零、能被图片查看器打开。
+        """
+        width = int(width)
+        height = int(height)
+        if width < 16 or height < 16:
+            raise BackendError("[mock] width / height 不能小于 16")
+        if width > 4096 or height > 4096:
+            raise BackendError("[mock] width / height 不能大于 4096")
+        directory = output_dir or os.path.join(tempfile.gettempdir(), "ue5_agent_mock")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, file_name or "ue5_agent_viewport.png")
+        _write_gradient_png(path, width, height)
+        return {
+            "path": path.replace("\\", "/"),
+            "width": width,
+            "height": height,
+            "bytes": os.path.getsize(path),
+            "camera_source": "mock",
+            "camera_location": [0.0, 0.0, 0.0],
+            "camera_rotation": [0.0, 0.0, 0.0],
+            "level": "/Game/Maps/DemoMap",
+            "note": "[mock] 这是程序生成的占位图，不是引擎渲染结果",
+            "fov": fov,
+        }
 
     # ---- ToolsetRegistry（模拟 UE 5.8 的真实情况：只注册了少数 toolset）----
     def _op_list_toolsets(self, **_: Any) -> dict:
