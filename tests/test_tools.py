@@ -24,7 +24,7 @@ from ue5_agent.tools import (  # noqa: E402
 def test_schemas_are_openai_compatible():
     tools = build_tools(MockBackend())
     schemas = tool_schemas(tools)
-    assert len(schemas) == 24, f"工具数量应为 24，实际 {len(schemas)}"
+    assert len(schemas) == 27, f"工具数量应为 27，实际 {len(schemas)}"
     for schema in schemas:
         assert schema["type"] == "function"
         fn = schema["function"]
@@ -258,5 +258,88 @@ def test_rename_assets_tool_rejects_actor_labels_as_paths():
     tools = build_tools(backend)
     ok, text = execute_tool(tools, "rename_assets", {
         "assets": ["DirectionalLight"], "pattern": "^D", "replacement": "L"})
+    assert ok is False
+    assert "/Game" in text
+
+
+# ---- 第五轮：材质实例参数 ----
+
+def test_get_material_params_lists_every_parameter_kind():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "get_material_params", {
+        "asset": "/Game/StarterContent/Materials/MI_Rock_A"})
+    assert ok is True, text
+    assert "Roughness" in text and "Tint" in text and "Albedo" in text
+    assert "UseTint" in text
+
+
+def test_set_material_params_requires_at_least_one_group():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params", {
+        "asset": "/Game/StarterContent/Materials/MI_Rock_A"})
+    assert ok is False
+    assert "get_material_params" in text
+
+
+def test_set_material_params_rejects_actor_labels_as_paths():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params", {
+        "asset": "DirectionalLight", "scalars": {"Roughness": 0.9}})
+    assert ok is False
+    assert "/Game" in text
+
+
+def test_set_material_params_writes_and_reads_back_through_the_mock():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params", {
+        "asset": "/Game/StarterContent/Materials/MI_Rock_A",
+        "scalars": {"Roughness": 0.42}, "dry_run": False})
+    assert ok is True, text
+    assert "0.42" in text
+    assert backend.material_params["/Game/StarterContent/Materials/MI_Rock_A"]["scalar"]["Roughness"] == 0.42
+
+
+def test_set_material_params_batch_defaults_to_dry_run():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    before = backend.material_params["/Game/StarterContent/Materials/MI_Rock_A"]["scalar"]["Roughness"]
+    ok, text = execute_tool(tools, "set_material_params_batch", {
+        "pairs": [{"asset": "/Game/StarterContent/Materials/MI_Rock_A",
+                   "params": {"Roughness": 0.05}}]})
+    assert ok is True, text
+    assert '"dry_run": true' in text
+    assert backend.material_params["/Game/StarterContent/Materials/MI_Rock_A"]["scalar"]["Roughness"] == before
+
+
+def test_set_material_params_batch_normalizes_and_applies():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params_batch", {
+        "pairs": [
+            {"asset": "/Game/StarterContent/Materials/MI_Rock_A", "params": {"Roughness": 0.05}},
+            {"asset": "/Game/StarterContent/Materials/MI_Rock_B", "params": {"Roughness": 0.06}},
+        ], "dry_run": False})
+    assert ok is True, text
+    assert backend.material_params["/Game/StarterContent/Materials/MI_Rock_A"]["scalar"]["Roughness"] == 0.05
+    assert backend.material_params["/Game/StarterContent/Materials/MI_Rock_B"]["scalar"]["Roughness"] == 0.06
+
+
+def test_set_material_params_batch_rejects_empty_pairs():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params_batch", {"pairs": []})
+    assert ok is False
+    assert "pairs" in text
+
+
+def test_set_material_params_batch_rejects_actor_labels_inside_pairs():
+    backend = MockBackend()
+    tools = build_tools(backend)
+    ok, text = execute_tool(tools, "set_material_params_batch", {
+        "pairs": [{"asset": "Floor", "params": {"Roughness": 0.1}}]})
     assert ok is False
     assert "/Game" in text

@@ -15,7 +15,7 @@ no C++ plugin to compile, no files dropped into your project, no `.uproject` edi
 DeepSeek / OpenAI / any OpenAI-compatible model, and exposes the same tool set as an **MCP server**
 so Claude Code / Cursor / Trae can drive the editor too.
 
-24 tools · 101 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
+27 tools · 119 tests, zero third-party dependencies · verified against UE 5.8.2 on Windows.
 
 Beyond spawning and moving actors, it can rename and duplicate them, read and write properties
 through dot paths (`light_component.intensity`), search assets with class filtering, save the
@@ -27,6 +27,12 @@ what an asset actually contains, and — critically — ask who references it be
 (`find_asset_referencers`). Asset paths are plain `/Game/...` package paths, no `.AssetName`
 suffix. Deletes are Force Deletes and do not go through the editor undo stack, so they default
 to a dry run too.
+
+Material instances are covered the same way: `get_material_params` enumerates every scalar,
+vector, texture and static-switch parameter, `set_material_params` writes one instance and
+reads every value back, and `set_material_params_batch` applies a shared set of values across
+many instances — plan first, then execute. Both setters verify by reading back, because the
+engine's setters can return `False` after a write that actually succeeded.
 
 | | |
 |---|---|
@@ -51,7 +57,7 @@ to a dry run too.
 | 引擎 | UE 5.8.2（正式发布版） |
 | 操作系统 | Windows 10 / 11 |
 | 通信通道 | Python Remote Execution（组播 `239.0.0.1:6766`） |
-| 验证状态 | 24 个工具全部对真实编辑器实测通过 |
+| 验证状态 | 27 个工具全部对真实编辑器实测通过 |
 
 ---
 
@@ -65,7 +71,7 @@ python -m ue5_agent.cli check          # 连真实编辑器，打印引擎/项�
 python run_demo_live.py                # 无 API Key 也能跑：agent 会真实修改当前关卡
 python run_demo_live.py --dry-run      # 只看剧本，不动编辑器
 python run_demo.py                     # 纯离线：假引擎 + 假模型，完全不碰 UE
-python tests\run_all.py                # 101 个测试用例，零依赖
+python tests\run_all.py                # 119 个测试用例，零依赖
 python eval\run_eval.py --self-test    # 跑分器自检，不需要 UE / API Key
 python eval\run_eval.py                # 对真引擎+真模型跑评测（需要 API Key）
 python -m ue5_agent.mcp_server         # 以 MCP server 方式启动（stdio）
@@ -186,7 +192,7 @@ python -m ue5_agent.cli check
 ┌──────────────────────────────┐
 │  Python agent 进程（客户端）   │
 │  ├── agent.py    核心循环     │  ← 发消息 → 收工具调用 → 执行 → 回灌 → 再发
-│  ├── tools.py   24 个工具     │  ← schema + 参数校验 + 结果裁剪
+│  ├── tools.py   27 个工具     │  ← schema + 参数校验 + 结果裁剪
 │  ├── llm.py      LLM 调用     │  ← OpenAI 兼容（DeepSeek/通义/GLM/Kimi/OpenAI）
 │  └── backends/   后端         │  ← remote_exec(真引擎) / mock(假引擎)
 └───────────────┬──────────────┘
@@ -265,7 +271,7 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 
 ---
 
-## 六、二十四个工具
+## 六、二十七个工具
 
 | 工具 | 作用 | 备注 |
 |---|---|---|
@@ -280,6 +286,9 @@ void BroadcastPongMessage(const FString& InDestinationNodeId) {
 | `set_actor_props` | 写属性（点路径），写完回读 | 写操作。`applied` 是回读值，不是它以为写了什么 |
 | `find_assets` | 在 `/Game` 下搜资产，可按类过滤 | 只读。返回 path + class，另有类型统计 |
 | `get_asset_props` | 读资产属性，按资产类分派取字段 | 只读。贴图尺寸走 `blueprint_get_size_*`，见下节 |
+| `get_material_params` | 读材质/材质实例的全部参数（标量/向量/贴图/开关） | 只读。**改参数前必须先调**，参数名只能这样枚举 |
+| `set_material_params` | 改一个材质实例的参数，写完回读 | 写操作。参数名先校验，写错整批拒绝 |
+| `set_material_params_batch` | 批量给多个材质实例改同一组参数 | **默认 dry_run**。一个不对整批不动 |
 | `rename_asset` | 资产改名/移动包路径，写完回读磁盘 | 写操作。目标已存在直接拒绝 |
 | `rename_assets` | 批量改名：一批路径 + 一条正则 + 替换串 | **默认 dry_run**。批次内撞名整批拒绝 |
 | `duplicate_asset` | 复制资产到新路径 | 写操作。原资产不动 |
@@ -362,6 +371,46 @@ Force Delete：不检查引用、会关掉资产编辑器、不进撤销栈。�
 （`/Game/X/Copied.Copied`），`AssetData.package_name` 不带（`/Game/X/Copied`），
 工具对外统一用后者。内部比对前先 `split(".")[0]` 归一化，否则传进来的路径匹配不上。
 另外 Asset label 与资产路径是两回事，把 `DirectionalLight` 当路径传会被参数校验挡住。
+
+### 材质实例批量改参：三个把「静默成功」堵死的设计
+
+调研里排行第二的痛点是「同一个材质的一百个实例要统一调某个参数」。
+这组工具做起来不难，难的是**它失败的方式全部是静默的**——实测踩到三条：
+
+**1. `set_material_instance_*_parameter_value` 写成功了也可能返回 `False`。**
+真机上 `set_material_instance_scalar_parameter_value(mi, "Roughness", 0.8)` 返回
+`False`，紧接着 `get_material_instance_scalar_parameter_value(mi, "Roughness")`
+读回 `0.800000011920929`。所以返回值只记录进 `returned` 字段、**不据此判定成败**，
+成败一律以回读为准，`readback` 里给的是改完之后重新读回来的值。
+
+**2. 写一个不存在的参数名不会报错，而且读回来是默认值。**
+`set_...(mi, "NoSuchParam", 1.0)` 返回 `False` 不抛异常；
+`get_...(mi, "NoSuchParam")` 返回 `1.0`。也就是说「写错名字」和「写成功」
+在返回值上完全一样。所以 `set_material_params` 在动手之前先用
+`get_scalar_parameter_names` / `get_vector_parameter_names` /
+`get_texture_parameter_names` / `get_static_switch_parameter_names`
+把现有参数名枚举出来比对，对不上就**整批拒绝**并列出这个实例上真正有哪些参数名。
+这也是 `get_material_params` 存在的理由：参数名没有别的办法查。
+
+**3. 父材质和材质实例都能读，但只有实例能写。**
+`get_*_parameter_names` / `get_material_instance_*_value` 对 `Material` 也能用
+（返回的是父材质里的默认值），但写参数只对材质实例有意义。
+`set_material_params` 会检查类名，碰上 `Material` 直接报错并指向 `run_python`。
+
+另外两个已知边界：
+- **`MaterialEditingLibrary` 是 BlueprintFunctionLibrary，不是 EditorSubsystem。**
+  `unreal.get_editor_subsystem(unreal.MaterialEditingLibrary)` 会直接
+  `TypeError: Parameter must be a 'Class'`。正确用法是 `unreal.MaterialEditingLibrary`
+  直接静态调用。
+- **`MaterialInstanceConstantFactoryNew` 没有 `initial_parent`。** 传它会
+  `Failed to find property 'initial_parent'`。要设父材质得先 `create_asset` 建出实例，
+  再 `mi.set_editor_property("parent", mat)`。
+
+`set_material_params` 默认 `dry_run=False`（单目标 + 强制回读，风险可控）；
+`set_material_params_batch` 默认 `dry_run=True`，因为一次动几十个资产，
+先看一眼计划比事后恢复便宜得多。批量版同样是「一个不对，整批不动」：
+路径不存在、不是材质实例、参数名对不上——任一条触发就整批拒绝，
+不会出现改了一半的情况。改完都不自动存盘。
 
 ### `rename_assets`：批量改名，以及它为什么先算一遍再动手
 
@@ -512,12 +561,12 @@ ToolCallAsyncResultString
 | 同名 Actor 歧义检测 — 按预期报错且不改动场景 | 已对真实编辑器实测 |
 | agent 循环、防死循环、重复调用守卫 | 已实测（9 用例） |
 | 工具层 schema / 校验 / 裁剪 / 错误回灌 | 已实测（22 用例） |
-| 生成代码的语法 | 已实测（40 个样本全覆盖） |
+| 生成代码的语法 | 已实测（45 个样本全覆盖） |
 | 生成代码的**实际执行**（注入假 unreal 真跑一遍） | 已实测（能抓运行时错误，不只是语法错误） |
 | 哨兵结果解析（嵌套字典、字符串内花括号、转义引号、粘日志） | 已实测 |
 | MCP 服务器（握手 / tools/list / tools/call / isError / 通知不回包 / stdout 纯净） | 已实测（14 用例 + 真子进程验证） |
 
-合计 **101 个测试用例，零第三方依赖**。
+合计 **119 个测试用例，零第三方依赖**。
 
 ### 还剩什么没验
 
@@ -650,6 +699,34 @@ ToolCallAsyncResultString
     要写 `r"_v\1"`。这个坑在真机验证时直接表现为「三个资产撞到同一个目标名」——
     好在查重拦住了，否则会留下一批名字里带控制字符的资产。
 
+24. **材质参数 setter 的返回值不可信**。`set_material_instance_scalar_parameter_value`
+    写成功了照样返回 `False`。这不是偶发——实测稳定复现。所以这组工具把返回值
+    单独记进 `returned` 字段，成败一律以紧跟其后的回读为准。
+
+25. **写不存在的材质参数名会静默通过**。`set_...(mi, "NoSuchParam", 1.0)` 不报错，
+    `get_...(mi, "NoSuchParam")` 返回默认值 `1.0`。「写错名字」和「写成功」
+    在返回值上没有区别，只有先枚举参数名才拦得住。这也解释了 `MaterialLibrary` 与
+    `MaterialEditingLibrary` 上那些 `get_*_parameter_names` 为什么是必需品——
+    5.8 里**只有**它们能枚举参数名（`get_material_instance_scalar_parameter_names`
+    不存在）。
+
+26. **`MaterialEditingLibrary` 不是 EditorSubsystem**。它是 BlueprintFunctionLibrary，
+    `unreal.get_editor_subsystem(...)` 传它直接
+    `TypeError: NativizeClass: Cannot nativize 'MaterialEditingLibrary' as 'Class'
+    (allowed Class type: 'EditorSubsystem')`。要直接 `unreal.MaterialEditingLibrary`
+    静态调用。
+
+27. **`MaterialInstanceConstantFactoryNew` 没有 `initial_parent` 属性**。传它会
+    `Failed to find property 'initial_parent'`。设父材质的正确姿势是
+    `create_asset(...)` 建出实例后再 `mi.set_editor_property("parent", mat)`。
+    类似的还有 `MaterialInstanceConstant` 没有 `physical_material`（正确名是
+    `phys_material`）。
+
+28. **`delete_directory` 只在目录空了才生效**。删探针残留时
+    `/Game/__ProbeMI__` 一直报 `delete_directory: False`，因为里头还躺着资产。
+    正确顺序是：`list_assets` 逐个 `load_asset` + `delete_loaded_asset`，
+    然后才 `EditorAssetLibrary.delete_directory(root)`。
+
 ---
 
 ## 九、文件清单
@@ -672,7 +749,7 @@ ue5-agent/
 │   ├── config.py                 配置
 │   ├── llm.py                    LLM 客户端（零依赖）+ ScriptedLLM（测试用假模型）
 │   ├── agent.py                  核心循环 + 守卫 + 轨迹记录
-│   ├── tools.py                  24 个工具 + 校验 + 裁剪
+│   ├── tools.py                  27 个工具 + 校验 + 裁剪
 │   ├── mcp_server.py             MCP 服务器（stdio），复用同一套工具
 │   ├── cli.py                    demo / check / once / chat
 │   └── backends/
@@ -683,8 +760,8 @@ ue5-agent/
     ├── run_all.py                零依赖测试运行器
     ├── fake_unreal.py            假 unreal 模块，用于离线真跑生成的代码
     ├── test_agent_loop.py        9 用例
-    ├── test_tools.py             22 用例
-    ├── test_remote_exec_backend.py  56 用例
+    ├── test_tools.py             30 用例
+    ├── test_remote_exec_backend.py  66 用例
     └── test_mcp_server.py        14 用例
 ```
 

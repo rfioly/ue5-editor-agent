@@ -414,14 +414,37 @@ class _FakeAssetSubsystem:
     - delete_directory 只在目录空了才移除目录本身。
     """
 
-    def __init__(self, assets=None, referencers=None):
+    def __init__(self, assets=None, referencers=None, material_params=None):
         self.assets: dict[str, object] = dict(assets or {
             "/Game/Props/SM_Chair": {"class": "StaticMesh"},
             "/Game/Mats/M_Rock": {"class": "Material"},
+            "/Game/Mats/MI_Rock_A": {"class": "MaterialInstanceConstant"},
+            "/Game/Mats/MI_Rock_B": {"class": "MaterialInstanceConstant"},
             "/Game/Tex/T_Grid": {"class": "Texture2D"},
         })
         self.dirs: set[str] = {"/Game"}
         self.referencers: dict[str, list[str]] = dict(referencers or {})
+        # 材质参数表：键是去后缀的资产路径，值是 {scalar/vector/texture/static_switch: dict}
+        self.material_params: dict[str, dict] = dict(material_params or {
+            "/Game/Mats/M_Rock": {
+                "scalar": {"Roughness": 0.5, "Metallic": 0.0},
+                "vector": {"Tint": [1.0, 0.5, 0.25, 1.0]},
+                "texture": {"Albedo": "/Engine/EngineResources/DefaultTexture"},
+                "static_switch": {"UseTint": False},
+            },
+            "/Game/Mats/MI_Rock_A": {
+                "scalar": {"Roughness": 0.5, "Metallic": 0.0},
+                "vector": {"Tint": [1.0, 0.5, 0.25, 1.0]},
+                "texture": {"Albedo": "/Engine/EngineResources/DefaultTexture"},
+                "static_switch": {"UseTint": False},
+            },
+            "/Game/Mats/MI_Rock_B": {
+                "scalar": {"Roughness": 0.25, "Metallic": 0.0},
+                "vector": {"Tint": [0.5, 0.5, 0.5, 1.0]},
+                "texture": {"Albedo": "/Engine/EngineResources/DefaultTexture"},
+                "static_switch": {"UseTint": True},
+            },
+        })
 
     # -- 辅助 --
     @staticmethod
@@ -536,6 +559,79 @@ class _FakeAssetObject:
         raise Exception(f"Failed to find property '{name}' on '{self._cls}'")
 
 
+class _FakeMaterialEditingLibrary:
+    """假 MaterialEditingLibrary（静态方法库）。
+
+    刻意照抄真引擎的两个怪行为：
+    1. set_material_instance_*_parameter_value 写成功了也可能返回 False ——
+       5.8.2 实测确实如此，所以这里恒返回 False，逼模板用回读判成败。
+    2. 读不存在的参数名不报错，返回默认值 1.0 —— 所以模板必须先枚举参数名。
+    参数表挂在 _FakeAssetSubsystem 上，这样"写进去"能被后续读取看到。
+    """
+
+    def __init__(self, asset_subsystem):
+        self._eas = asset_subsystem
+
+    # -- 参数名枚举 --
+    def _names(self, obj, kind):
+        params = self._eas.material_params.get(self._eas._bare(obj.get_path_name()))
+        return list(((params or {}).get(kind) or {}).keys())
+
+    def get_scalar_parameter_names(self, obj):
+        return self._names(obj, "scalar")
+
+    def get_vector_parameter_names(self, obj):
+        return self._names(obj, "vector")
+
+    def get_texture_parameter_names(self, obj):
+        return self._names(obj, "texture")
+
+    def get_static_switch_parameter_names(self, obj):
+        return self._names(obj, "static_switch")
+
+    # -- 读 --
+    def _get(self, obj, kind, name):
+        params = self._eas.material_params.get(self._eas._bare(obj.get_path_name())) or {}
+        # 真引擎：不存在的参数名不抛异常，返回默认值
+        return (params.get(kind) or {}).get(str(name), 1.0 if kind == "scalar" else None)
+
+    def get_material_instance_scalar_parameter_value(self, obj, name):
+        return self._get(obj, "scalar", name)
+
+    def get_material_instance_vector_parameter_value(self, obj, name):
+        return self._get(obj, "vector", name)
+
+    def get_material_instance_texture_parameter_value(self, obj, name):
+        return self._get(obj, "texture", name)
+
+    def get_material_instance_static_switch_parameter_value(self, obj, name):
+        return self._get(obj, "static_switch", name)
+
+    # -- 写（恒返回 False，对齐真机实测） --
+    def _set(self, obj, kind, name, value):
+        bare = self._eas._bare(obj.get_path_name())
+        params = self._eas.material_params.setdefault(bare, {})
+        params.setdefault(kind, {})[str(name)] = value
+        return False
+
+    def set_material_instance_scalar_parameter_value(self, obj, name, value):
+        return self._set(obj, "scalar", name, float(value))
+
+    def set_material_instance_vector_parameter_value(self, obj, name, value):
+        if isinstance(value, LinearColor):
+            value = [value.r, value.g, value.b, value.a]
+        return self._set(obj, "vector", name, list(value))
+
+    def set_material_instance_texture_parameter_value(self, obj, name, value):
+        return self._set(obj, "texture", name, str(value))
+
+    def set_material_instance_static_switch_parameter_value(self, obj, name, value):
+        return self._set(obj, "static_switch", name, bool(value))
+
+    def update_material_instance(self, obj):
+        return None   # 真引擎返回 None
+
+
 def install(actor_subsystem=None, editor_subsystem=None,
            level_subsystem=None, asset_subsystem=None) -> types.ModuleType:
     """把假 unreal 装进 sys.modules，返回模块对象。
@@ -576,6 +672,10 @@ def install(actor_subsystem=None, editor_subsystem=None,
         module.LevelEditorSubsystem: level_subsystem or _LevelEditorSubsystem(),
         module.EditorAssetSubsystem: asset_subsystem or _FakeAssetSubsystem(),
     }
+    # MaterialEditingLibrary 是静态函数库，不是 EditorSubsystem ——
+    # get_editor_subsystem(它) 在真引擎上直接 TypeError，所以这样直接挂上去。
+    _eas = _subsystems[module.EditorAssetSubsystem]
+    module.MaterialEditingLibrary = _FakeMaterialEditingLibrary(_eas)
     module.get_editor_subsystem = lambda cls: _subsystems.get(cls)
     module.load_class = lambda outer, path: None
     module.register_slate_post_tick_callback = lambda fn: object()

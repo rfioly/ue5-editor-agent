@@ -217,6 +217,53 @@ def _tool_get_asset_props(backend: Backend, asset: str) -> dict:
     return backend.call("get_asset_props", asset=_require_asset_path(asset, "asset"))
 
 
+def _tool_get_material_params(backend: Backend, asset: str) -> dict:
+    return backend.call("get_material_params", asset=_require_asset_path(asset, "asset"))
+
+
+def _tool_set_material_params(
+    backend: Backend,
+    asset: str,
+    scalars: dict | None = None,
+    vectors: dict | None = None,
+    textures: dict | None = None,
+    static_switch: dict | None = None,
+    dry_run: bool = False,
+) -> dict:
+    path = _require_asset_path(asset, "asset")
+    if not any((scalars, vectors, textures, static_switch)):
+        raise ValueError(
+            "至少给一组参数：scalars / vectors / textures / static_switch。"
+            "不知道有哪些参数名就先调 get_material_params。")
+    return backend.call(
+        "set_material_params", asset=path,
+        scalars=scalars or {}, vectors=vectors or {}, textures=textures or {},
+        static_switch=static_switch or {}, dry_run=bool(dry_run))
+
+
+def _tool_set_material_params_batch(
+    backend: Backend,
+    pairs: list,
+    scalars: dict | None = None,
+    dry_run: bool = True,
+) -> dict:
+    if not pairs:
+        raise ValueError(
+            "pairs 不能为空。格式是 [{\"asset\": \"/Game/X/MI_A\", \"params\": {\"Roughness\": 0.8}}]。")
+    normalized = []
+    for item in pairs:
+        if not isinstance(item, dict):
+            raise ValueError("pairs 的每一项都必须是 {asset, params} 对象。")
+        path = _require_asset_path(item.get("asset"), "pairs[].asset")
+        params = item.get("params") or {}
+        if not isinstance(params, dict):
+            raise ValueError("params 必须是一个对象，键是参数名。")
+        normalized.append({"asset": path, "params": params})
+    return backend.call(
+        "set_material_params_batch", pairs=normalized,
+        scalars=scalars or {}, dry_run=bool(dry_run))
+
+
 # ---- ToolsetRegistry：Epic 5.8 自带的能力注册表 ----
 # 注意：它不是"830 个工具随便用"。当前探到的实际情况是只有少数 toolset 注册上台
 # （AgentSkillToolset、BehaviorTreeTools 等），更多要靠启用对应的 Editor Toolset 插件。
@@ -808,6 +855,77 @@ def build_tools(backend: Backend) -> dict[str, Tool]:
                 "required": ["asset"],
             },
             run=bind(_tool_get_asset_props),
+        ),
+        Tool(
+            name="get_material_params",
+            description=(
+                "读材质或材质实例的全部参数：标量、向量、贴图、静态开关，一次给全。"
+                "父材质和材质实例都能读，接口是同一套。这是改参数前必须先走的一步——"
+                "材质实例上到底有哪些参数名，只能这样枚举出来。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "asset": {"type": "string",
+                              "description": "材质或材质实例路径，例如 /Game/Materials/MI_Rock"},
+                },
+                "required": ["asset"],
+            },
+            run=bind(_tool_get_material_params),
+        ),
+        Tool(
+            name="set_material_params",
+            description=(
+                "改一个材质实例的参数并回读确认。父材质本身改不了（用 run_python）。"
+                "参数名先过一遍枚举校验：写错名字会整批拒绝，不会静默写进一个不存在的参数。"
+                "返回的 readback 是改完重新读回来的值，不是把入参回显。"
+                "**改完不会自动存盘**，要落盘用 save_asset / run_python。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "asset": {"type": "string", "description": "材质实例路径"},
+                    "scalars": {"type": "object",
+                                "description": "标量参数，例如 {\"Roughness\": 0.8}"},
+                    "vectors": {"type": "object",
+                                "description": "向量参数，值是 3 或 4 个数，例如 {\"Tint\": [1, 0.5, 0.25]}"},
+                    "textures": {"type": "object",
+                                 "description": "贴图参数，值是贴图资产路径"},
+                    "static_switch": {"type": "object",
+                                      "description": "静态开关，值是 true / false"},
+                    "dry_run": {"type": "boolean",
+                                "description": "true 只返回会改什么。默认 false（单目标、有回读，风险可控）"},
+                },
+                "required": ["asset"],
+            },
+            run=bind(_tool_set_material_params),
+        ),
+        Tool(
+            name="set_material_params_batch",
+            description=(
+                "批量给多个材质实例改同一组参数——「同一个材质的一百个实例统一调粗糙度」"
+                "这种活就是它。**默认 dry_run=True**。"
+                "整批预检：有一个路径不存在、不是材质实例、或参数名对不上，整批不动。"
+                "结果里每个实例给的是回读值。改完同样不自动存盘。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pairs": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": (
+                            "目标列表，每项 {\"asset\": \"路径\", \"params\": {\"参数名\": 值}}。"
+                            "params 里的值可以是标量也可以是 3/4 个数的向量。"),
+                    },
+                    "scalars": {"type": "object",
+                                "description": "所有目标共用的标量参数，会和每项的 params 合并（后者优先）"},
+                    "dry_run": {"type": "boolean",
+                                "description": "默认 true 只返回计划；false 才真的改"},
+                },
+                "required": ["pairs"],
+            },
+            run=bind(_tool_set_material_params_batch),
         ),
         Tool(
             name="run_python",

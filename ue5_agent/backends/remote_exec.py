@@ -1110,6 +1110,294 @@ _result = {"ok": True, "result": {
 }}
 """
 
+TPL_GET_MATERIAL_PARAMS = """
+import unreal
+_asset = $asset
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+_mel = unreal.MaterialEditingLibrary
+
+_asset = str(_asset).split(".")[0]
+if not _eas.does_asset_exist(_asset):
+    raise ValueError("资产不存在：%s。请先用 find_assets 确认真实路径。" % _asset)
+_obj = _eas.load_asset(_asset)
+_cls = _obj.get_class().get_name()
+
+# 父材质（Material）与材质实例（MaterialInstanceConstant）都能查，接口是同一套。
+_out = {"asset": _asset, "class": _cls, "scalar": {}, "vector": {}, "texture": {},
+        "static_switch": {}}
+_errors = {}
+
+def _plain(_v):
+    if _v is None or isinstance(_v, (str, int, float, bool)):
+        return _v
+    if hasattr(_v, "r") and hasattr(_v, "g") and hasattr(_v, "b"):
+        return [round(float(_v.r), 4), round(float(_v.g), 4), round(float(_v.b), 4),
+                round(float(getattr(_v, "a", 1.0)), 4)]
+    if hasattr(_v, "get_path_name"):
+        return str(_v.get_path_name())
+    if isinstance(_v, (list, tuple)):
+        return [_plain(_x) for _x in _v]
+    return repr(_v)
+
+for _kind, _namer, _getter in (
+    ("scalar", _mel.get_scalar_parameter_names, _mel.get_material_instance_scalar_parameter_value),
+    ("vector", _mel.get_vector_parameter_names, _mel.get_material_instance_vector_parameter_value),
+    ("texture", _mel.get_texture_parameter_names, _mel.get_material_instance_texture_parameter_value),
+    ("static_switch", _mel.get_static_switch_parameter_names,
+     _mel.get_material_instance_static_switch_parameter_value),
+):
+    try:
+        _names = [str(_n) for _n in _namer(_obj)]
+    except Exception as _e:
+        _errors[_kind] = str(_e).split("\\n")[0][:160]
+        continue
+    for _n in _names:
+        try:
+            _out[_kind][_n] = _plain(_getter(_obj, _n))
+        except Exception as _e:
+            _errors["%s.%s" % (_kind, _n)] = str(_e).split("\\n")[0][:160]
+
+_out["total"] = sum(len(_out[_k]) for _k in ("scalar", "vector", "texture", "static_switch"))
+_out["errors"] = _errors
+_out["note"] = ("这是当前生效的值（材质实例已覆盖的取覆盖值，没覆盖的取父材质默认值）。"
+                "要改请用 set_material_params。")
+
+_result = {"ok": True, "result": _out}
+"""
+
+TPL_SET_MATERIAL_PARAMS = """
+import unreal
+_asset = $asset
+_scalars = $scalars
+_vectors = $vectors
+_textures = $textures
+_switches = $switches
+_dry = $dry_run
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+_mel = unreal.MaterialEditingLibrary
+
+_asset = str(_asset).split(".")[0]
+if not _eas.does_asset_exist(_asset):
+    raise ValueError("资产不存在：%s。请先用 find_assets 确认真实路径。" % _asset)
+_obj = _eas.load_asset(_asset)
+_cls = _obj.get_class().get_name()
+if _cls not in ("MaterialInstanceConstant", "MaterialInstance", "MaterialInstanceDynamic"):
+    raise ValueError(
+        "只能改材质实例的参数，当前是 %s。要改父材质本身请用 run_python。" % _cls)
+
+# 先枚举当前参数名：查不存在的名字不会报错，只会返回默认值，
+# 那种「静默成功」比报错危险得多，所以在动手之前就把名字挡住。
+_known = {}
+for _kind, _namer in (
+    ("scalar", _mel.get_scalar_parameter_names),
+    ("vector", _mel.get_vector_parameter_names),
+    ("texture", _mel.get_texture_parameter_names),
+    ("static_switch", _mel.get_static_switch_parameter_names),
+):
+    try:
+        _known[_kind] = set(str(_n) for _n in _namer(_obj))
+    except Exception:
+        _known[_kind] = set()
+
+_requests = []
+for _n, _v in (_scalars or {}).items():
+    _requests.append(("scalar", str(_n), _v))
+for _n, _v in (_vectors or {}).items():
+    _requests.append(("vector", str(_n), _v))
+for _n, _v in (_textures or {}).items():
+    _requests.append(("texture", str(_n), str(_v)))
+for _n, _v in (_switches or {}).items():
+    _requests.append(("static_switch", str(_n), bool(_v)))
+
+if not _requests:
+    raise ValueError("没有给出任何要改的参数。用 scalars / vectors / textures / static_switch 之一。")
+
+_unknown = [{"kind": _k, "name": _n} for _k, _n, _v in _requests if _n not in _known[_k]]
+if _unknown:
+    raise ValueError(
+        "这些参数在这个材质实例上不存在，一个都不改：%s。现有参数：%s"
+        % (_unknown, {_k: sorted(_v) for _k, _v in _known.items() if _v}))
+
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True, "asset": _asset, "class": _cls,
+        "would_change": [{"kind": _k, "name": _n, "value": repr(_v)} for _k, _n, _v in _requests],
+        "count": len(_requests),
+        "note": "预演。要真的改，把 dry_run 设成 false。",
+    }}
+else:
+    def _flat(_v):
+        if _v is None or isinstance(_v, (bool, int, float, str)):
+            return _v
+        if hasattr(_v, "r") and hasattr(_v, "g") and hasattr(_v, "b"):
+            return [round(float(_v.r), 4), round(float(_v.g), 4), round(float(_v.b), 4),
+                    round(float(getattr(_v, "a", 1.0)), 4)]
+        if hasattr(_v, "get_path_name"):
+            return str(_v.get_path_name())
+        return repr(_v)
+
+    _applied = []
+    _failed = []
+    _readers = {
+        "scalar": _mel.get_material_instance_scalar_parameter_value,
+        "vector": _mel.get_material_instance_vector_parameter_value,
+        "texture": _mel.get_material_instance_texture_parameter_value,
+        "static_switch": _mel.get_material_instance_static_switch_parameter_value,
+    }
+    _setters = {
+        "scalar": _mel.set_material_instance_scalar_parameter_value,
+        "vector": _mel.set_material_instance_vector_parameter_value,
+        "texture": _mel.set_material_instance_texture_parameter_value,
+        "static_switch": _mel.set_material_instance_static_switch_parameter_value,
+    }
+    for _k, _n, _v in _requests:
+        try:
+            _arg = _v
+            if _k == "vector":
+                if isinstance(_v, (list, tuple)):
+                    if len(_v) == 3:
+                        _arg = unreal.LinearColor(float(_v[0]), float(_v[1]), float(_v[2]), 1.0)
+                    elif len(_v) == 4:
+                        _arg = unreal.LinearColor(float(_v[0]), float(_v[1]),
+                                                 float(_v[2]), float(_v[3]))
+                    else:
+                        raise ValueError("vector 参数要 3 或 4 个数，收到 %d 个" % len(_v))
+            elif _k == "texture":
+                _arg = _eas.load_asset(str(_v))
+                if _arg is None:
+                    raise ValueError("贴图加载失败：%s" % _v)
+            # 注意：实测这个 setter 经常返回 False 但其实写成功了，
+            # 所以返回值只记录、不据此判定成败——成败一律以回读为准。
+            _returned = _setters[_k](_obj, _n, _arg)
+            _back = _readers[_k](_obj, _n)
+            _applied.append({"kind": _k, "name": _n, "returned": bool(_returned),
+                             "readback": _flat(_back)})
+        except Exception as _e:
+            _failed.append({"kind": _k, "name": _n,
+                            "error": str(_e).split("\\n")[0][:200]})
+    if not _applied:
+        raise RuntimeError("一个参数都没改成功：%s" % _failed[:5])
+    try:
+        _mel.update_material_instance(_obj)
+        _updated = True
+    except Exception:
+        _updated = False
+    _result = {"ok": True, "result": {
+        "dry_run": False, "asset": _asset, "class": _cls,
+        "applied": _applied, "failed": _failed,
+        "updated": _updated,
+        "note": ("参数已写进材质实例但**还没存盘**，要落盘请调 save_asset。"
+                 "readback 是改完之后重新读回来的值，不是把入参回显。"),
+    }}
+"""
+
+TPL_SET_MATERIAL_PARAMS_BATCH = """
+import unreal
+_pairs = $pairs
+_scalars = $scalars
+_vectors = $vectors
+_dry = $dry_run
+_eas = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+_mel = unreal.MaterialEditingLibrary
+
+if not _pairs:
+    raise ValueError("pairs 不能为空，给一组 {asset, params} 对象。")
+
+_plan = []
+_missing = []
+_not_mi = []
+_unknown = []
+for _item in _pairs:
+    _asset = str(_item.get("asset") or "").split(".")[0]
+    if not _asset or not _eas.does_asset_exist(_asset):
+        _missing.append(_asset or "(空路径)")
+        continue
+    _obj = _eas.load_asset(_asset)
+    _cls = _obj.get_class().get_name()
+    if _cls not in ("MaterialInstanceConstant", "MaterialInstance"):
+        _not_mi.append({"asset": _asset, "class": _cls})
+        continue
+    _known = set()
+    for _namer in (_mel.get_scalar_parameter_names, _mel.get_vector_parameter_names):
+        try:
+            _known |= set(str(_n) for _n in _namer(_obj))
+        except Exception:
+            pass
+    _want = dict(_scalars or {})
+    _want.update(_item.get("params") or {})
+    _bad = [str(_k) for _k in _want if str(_k) not in _known]
+    if _bad:
+        _unknown.append({"asset": _asset, "unknown": _bad, "known": sorted(_known)})
+        continue
+    _plan.append({"asset": _asset, "params": {str(_k): _v for _k, _v in _want.items()}})
+
+if _missing:
+    raise ValueError("这些资产不存在，整批不动：%s。请先用 find_assets 确认真实路径。" % _missing)
+if _not_mi:
+    raise ValueError("这些不是材质实例，整批不动：%s" % _not_mi)
+if _unknown:
+    raise ValueError("这些参数名不存在，整批不动：%s" % _unknown)
+if not _plan:
+    raise ValueError("没有任何可改的材质实例。")
+
+if _dry:
+    _result = {"ok": True, "result": {
+        "dry_run": True, "count": len(_plan),
+        "plan": [{"asset": _p["asset"], "params": {k: repr(v) for k, v in _p["params"].items()}}
+                 for _p in _plan[:100]],
+        "note": "预演。要真的改，把 dry_run 设成 false。",
+    }}
+else:
+    def _flat(_v):
+        if _v is None or isinstance(_v, (bool, int, float, str)):
+            return _v
+        if hasattr(_v, "r") and hasattr(_v, "g") and hasattr(_v, "b"):
+            return [round(float(_v.r), 4), round(float(_v.g), 4), round(float(_v.b), 4),
+                    round(float(getattr(_v, "a", 1.0)), 4)]
+        if hasattr(_v, "get_path_name"):
+            return str(_v.get_path_name())
+        return repr(_v)
+
+    _applied = []
+    _failed = []
+    for _p in _plan:
+        _obj = _eas.load_asset(_p["asset"])
+        _one = {}
+        for _n, _v in _p["params"].items():
+            try:
+                if isinstance(_v, (list, tuple)):
+                    if len(_v) not in (3, 4):
+                        raise ValueError("vector 参数要 3 或 4 个数")
+                    _arg = unreal.LinearColor(*[float(_x) for _x in _v]) if len(_v) == 4 else \
+                        unreal.LinearColor(float(_v[0]), float(_v[1]), float(_v[2]), 1.0)
+                    _setter = _mel.set_material_instance_vector_parameter_value
+                    _reader = _mel.get_material_instance_vector_parameter_value
+                else:
+                    _arg = float(_v)
+                    _setter = _mel.set_material_instance_scalar_parameter_value
+                    _reader = _mel.get_material_instance_scalar_parameter_value
+                _setter(_obj, _n, _arg)   # 返回值不可信，一律回读
+                _one[_n] = _flat(_reader(_obj, _n))
+            except Exception as _e:
+                _one[_n] = "ERROR: %s" % str(_e).split("\\n")[0][:120]
+        try:
+            _mel.update_material_instance(_obj)
+        except Exception:
+            pass
+        if any(str(_x).startswith("ERROR:") for _x in _one.values()):
+            _failed.append({"asset": _p["asset"], "results": _one})
+        else:
+            _applied.append({"asset": _p["asset"], "results": _one})
+    if not _applied:
+        raise RuntimeError("一个都没改成功：%s" % _failed[:3])
+    _result = {"ok": True, "result": {
+        "dry_run": False, "applied_count": len(_applied), "failed_count": len(_failed),
+        "applied": _applied[:100], "failed": _failed[:20],
+        "note": ("参数已写进材质实例但**还没存盘**，要落盘请用 save_asset。"
+                 "结果是回读值，不是入参回显。"),
+    }}
+"""
+
 TPL_RUN_PYTHON = """
 import unreal
 import io
@@ -1324,6 +1612,24 @@ class RemoteExecutionBackend(Backend):
                           load_assets=bool(kwargs.get("load_assets", False)))
         if op == "get_asset_props":
             return render(TPL_GET_ASSET_PROPS, asset=_s(kwargs.get("asset") or ""))
+        if op == "get_material_params":
+            return render(TPL_GET_MATERIAL_PARAMS, asset=_s(kwargs.get("asset") or ""))
+        if op == "set_material_params":
+            return render(
+                TPL_SET_MATERIAL_PARAMS,
+                asset=_s(kwargs.get("asset") or ""),
+                scalars=json.dumps(kwargs.get("scalars") or {}, ensure_ascii=False, default=str),
+                vectors=json.dumps(kwargs.get("vectors") or {}, ensure_ascii=False, default=str),
+                textures=json.dumps(kwargs.get("textures") or {}, ensure_ascii=False, default=str),
+                switches=json.dumps(kwargs.get("static_switch") or {}, ensure_ascii=False, default=str),
+                dry_run=bool(kwargs.get("dry_run", True)))
+        if op == "set_material_params_batch":
+            return render(
+                TPL_SET_MATERIAL_PARAMS_BATCH,
+                pairs=json.dumps(kwargs.get("pairs") or [], ensure_ascii=False, default=str),
+                scalars=json.dumps(kwargs.get("scalars") or {}, ensure_ascii=False, default=str),
+                vectors=json.dumps(kwargs.get("vectors") or {}, ensure_ascii=False, default=str),
+                dry_run=bool(kwargs.get("dry_run", True)))
         if op == "delete_actors":
             labels = [str(v) for v in (kwargs.get("labels") or [])]
             return render(TPL_DELETE_ACTORS,

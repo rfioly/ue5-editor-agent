@@ -94,7 +94,29 @@ def _default_assets() -> list[dict]:
         {"path": "/Game/StarterContent/Materials/M_Rock", "class": "Material"},
         {"path": "/Game/StarterContent/Blueprints/BP_Light", "class": "Blueprint"},
         {"path": "/Game/Textures/T_Grid", "class": "Texture2D"},
+        {"path": "/Game/StarterContent/Materials/MI_Rock_A", "class": "MaterialInstanceConstant"},
+        {"path": "/Game/StarterContent/Materials/MI_Rock_B", "class": "MaterialInstanceConstant"},
     ]
+
+
+def _default_material_params() -> dict[str, dict]:
+    """假材质参数表：父材质 + 两个实例，覆盖 scalar / vector / texture / switch 四类。
+
+    两个实例的初始值不同，这样「批量改参」的测试才验得出来是不是每一条都改了。
+    """
+    def _params(roughness: float, tint: list[float], use_tint: bool) -> dict:
+        return {
+            "scalar": {"Roughness": roughness, "Metallic": 0.0},
+            "vector": {"Tint": tint},
+            "texture": {"Albedo": "/Engine/EngineResources/DefaultTexture"},
+            "static_switch": {"UseTint": use_tint},
+        }
+
+    return {
+        "/Game/StarterContent/Materials/M_Rock": _params(0.5, [1.0, 0.5, 0.25, 1.0], False),
+        "/Game/StarterContent/Materials/MI_Rock_A": _params(0.5, [1.0, 0.5, 0.25, 1.0], False),
+        "/Game/StarterContent/Materials/MI_Rock_B": _params(0.25, [0.5, 0.5, 0.5, 1.0], True),
+    }
 
 
 def _default_referencers() -> dict[str, list[str]]:
@@ -118,6 +140,7 @@ class MockBackend(Backend):
         self.assets: list[dict] = _default_assets()
         self.asset_referencers: dict[str, list[str]] = _default_referencers()
         self.props: dict[str, dict] = _default_props()
+        self.material_params: dict[str, dict] = _default_material_params()
         self.spawn_count = 0
         self.saved_count = 0
         self.viewport_camera: tuple[list[float], list[float]] = (
@@ -407,6 +430,178 @@ class MockBackend(Backend):
         item = self._find_asset(asset)
         return {"properties": {"asset": item["path"], "class": item["class"]},
                 "note": "[mock] 假资产表"}
+
+    # ---- 材质实例参数 ----
+    def _op_get_material_params(self, asset: str = "") -> dict:
+        item = self._find_asset(asset)
+        if item["class"] not in ("MaterialInstanceConstant", "MaterialInstance",
+                                 "Material"):
+            raise BackendError(
+                f"只能读材质/材质实例的参数，{item['path']} 是 {item['class']}。")
+        params = self.material_params.get(item["path"])
+        if params is None:
+            raise BackendError(
+                f"{item['path']} 上没有任何参数。"
+                "父材质里没有 Scalar/Vector/Texture/Switch 参数时就是这样。")
+        out = {
+            "asset": item["path"], "class": item["class"],
+            "scalar": dict(params.get("scalar") or {}),
+            "vector": {k: list(v) for k, v in (params.get("vector") or {}).items()},
+            "texture": dict(params.get("texture") or {}),
+            "static_switch": dict(params.get("static_switch") or {}),
+        }
+        out["total"] = sum(len(out[k]) for k in
+                           ("scalar", "vector", "texture", "static_switch"))
+        out["errors"] = {}
+        out["note"] = "[mock] 假参数表"
+        return out
+
+    def _op_set_material_params(
+        self,
+        asset: str = "",
+        scalars: dict | None = None,
+        vectors: dict | None = None,
+        textures: dict | None = None,
+        static_switch: dict | None = None,
+        dry_run: bool = True,
+    ) -> dict:
+        item = self._find_asset(asset)
+        if item["class"] not in ("MaterialInstanceConstant", "MaterialInstance"):
+            raise BackendError(
+                f"只能改材质实例的参数，当前是 {item['class']}。要改父材质本身请用 run_python。")
+        current = self.material_params.get(item["path"])
+        if current is None:
+            raise BackendError(f"{item['path']} 上没有任何参数。")
+
+        requests = []
+        for kind, given in (("scalar", scalars), ("vector", vectors),
+                            ("texture", textures), ("static_switch", static_switch)):
+            for name, value in (given or {}).items():
+                requests.append((kind, str(name), value))
+        if not requests:
+            raise BackendError("没有给出任何要改的参数。")
+
+        known = {k: set((current.get(k) or {}).keys()) for k in
+                 ("scalar", "vector", "texture", "static_switch")}
+        unknown = [{"kind": k, "name": n} for k, n, _v in requests if n not in known[k]]
+        if unknown:
+            raise BackendError(
+                f"这些参数在这个材质实例上不存在，一个都不改：{unknown}。"
+                f"现有参数：{ {k: sorted(v) for k, v in known.items() if v} }")
+
+        if dry_run:
+            return {
+                "dry_run": True, "asset": item["path"], "class": item["class"],
+                "would_change": [{"kind": k, "name": n, "value": repr(v)}
+                                 for k, n, v in requests],
+                "count": len(requests),
+                "note": "[mock] 预演。要真的改，把 dry_run 设成 false。",
+            }
+
+        applied = []
+        for kind, name, value in requests:
+            if kind == "vector":
+                if not isinstance(value, (list, tuple)) or len(value) not in (3, 4):
+                    raise BackendError("vector 参数要 3 或 4 个数")
+                stored = [float(v) for v in value]
+                if len(stored) == 3:
+                    stored.append(1.0)
+            elif kind == "scalar":
+                stored = float(value)
+            elif kind == "static_switch":
+                stored = bool(value)
+            else:
+                stored = str(value)
+            current[kind][name] = stored
+            applied.append({"kind": kind, "name": name, "returned": False,
+                            "readback": (stored if not isinstance(stored, list)
+                                         else [round(float(v), 4) for v in stored])})
+        return {
+            "dry_run": False, "asset": item["path"], "class": item["class"],
+            "applied": applied, "failed": [], "updated": True,
+            "note": "[mock] 假参数表。注意 returned 恒为 False——"
+                    "真机上这个 setter 也经常返回 False 但其实写成功了，成败以回读为准。",
+        }
+
+    def _op_set_material_params_batch(
+        self,
+        pairs: list | None = None,
+        scalars: dict | None = None,
+        vectors: dict | None = None,
+        dry_run: bool = True,
+    ) -> dict:
+        pairs = list(pairs or [])
+        if not pairs:
+            raise BackendError("pairs 不能为空，给一组 {asset, params} 对象。")
+
+        plan = []
+        missing = []
+        not_mi = []
+        unknown = []
+        for raw in pairs:
+            path = str((raw or {}).get("asset") or "").split(".")[0]
+            if not path:
+                missing.append("(空路径)")
+                continue
+            match = [a for a in self.assets if a["path"].split(".")[0] == path]
+            if not match:
+                missing.append(path)
+                continue
+            cls = match[0]["class"]
+            if cls not in ("MaterialInstanceConstant", "MaterialInstance"):
+                not_mi.append({"asset": path, "class": cls})
+                continue
+            current = self.material_params.get(path) or {}
+            known = set()
+            for kind in ("scalar", "vector"):
+                known |= set((current.get(kind) or {}).keys())
+            want = dict(scalars or {})
+            want.update((raw or {}).get("params") or {})
+            bad = [str(k) for k in want if str(k) not in known]
+            if bad:
+                unknown.append({"asset": path, "unknown": bad, "known": sorted(known)})
+                continue
+            plan.append({"asset": path, "params": {str(k): v for k, v in want.items()}})
+
+        if missing:
+            raise BackendError(f"这些资产不存在，整批不动：{missing}。")
+        if not_mi:
+            raise BackendError(f"这些不是材质实例，整批不动：{not_mi}")
+        if unknown:
+            raise BackendError(f"这些参数名不存在，整批不动：{unknown}")
+        if not plan:
+            raise BackendError("没有任何可改的材质实例。")
+
+        if dry_run:
+            return {
+                "dry_run": True, "count": len(plan),
+                "plan": [{"asset": p["asset"],
+                          "params": {k: repr(v) for k, v in p["params"].items()}}
+                         for p in plan[:100]],
+                "note": "[mock] 预演。要真的改，把 dry_run 设成 false。",
+            }
+
+        applied = []
+        for p in plan:
+            current = self.material_params[p["asset"]]
+            results = {}
+            for name, value in p["params"].items():
+                if isinstance(value, (list, tuple)):
+                    stored = [float(v) for v in value]
+                    if len(stored) == 3:
+                        stored.append(1.0)
+                    current.setdefault("vector", {})[name] = stored
+                    results[name] = [round(float(v), 4) for v in stored]
+                else:
+                    stored = float(value)
+                    current.setdefault("scalar", {})[name] = stored
+                    results[name] = stored
+            applied.append({"asset": p["asset"], "results": results})
+        return {
+            "dry_run": False, "applied_count": len(applied), "failed_count": 0,
+            "applied": applied[:100], "failed": [],
+            "note": "[mock] 假参数表",
+        }
 
     # ---- 删除 / 复制 / 改名 ----
     def _op_delete_actors(self, labels: list[str] | None = None, dry_run: bool = True) -> dict:

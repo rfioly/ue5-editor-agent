@@ -74,6 +74,22 @@ SAMPLE_CALLS = [
     ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock"}),
     ("find_asset_referencers", {"asset": "/Game/Mats/M_Rock", "load_assets": True}),
     ("get_asset_props", {"asset": "/Game/Tex/T_Grid"}),
+    # ---- 第五轮：材质实例参数 ----
+    ("get_material_params", {"asset": "/Game/StarterContent/Materials/MI_Rock_A"}),
+    ("set_material_params", {"asset": "/Game/StarterContent/Materials/MI_Rock_A",
+                             "scalars": {"Roughness": 0.8}}),
+    ("set_material_params", {"asset": "/Game/StarterContent/Materials/MI_Rock_A",
+                             "vectors": {"Tint": [0.1, 0.2, 0.3]},
+                             "textures": {"Albedo": "/Engine/EngineResources/DefaultTexture"},
+                             "static_switch": {"UseTint": True}, "dry_run": False}),
+    ("set_material_params_batch", {
+        "pairs": [{"asset": "/Game/StarterContent/Materials/MI_Rock_A",
+                   "params": {"Roughness": 0.1}},
+                  {"asset": "/Game/StarterContent/Materials/MI_Rock_B",
+                   "params": {"Roughness": 0.2}}]}),
+    ("set_material_params_batch", {
+        "pairs": [{"asset": "/Game/StarterContent/Materials/MI_Rock_A", "params": {}}],
+        "scalars": {"Metallic": 1.0}, "dry_run": False}),
     # ---- 第四轮：批量改名 ----
     ("rename_assets", {"assets": ["/Game/Tex/T_Grid"],
                        "pattern": "^T_", "replacement": "TEX_"}),
@@ -119,7 +135,9 @@ def test_generated_body_has_no_template_escape_leftovers():
                             "$location", "$rotation",
                             "$source", "$destination", "$assets",
                             "$recursive", "$load_assets", "$asset",
-                            "$pattern", "$replacement"):
+                            "$pattern", "$replacement",
+                            "$scalars", "$vectors", "$textures", "$switches",
+                            "$pairs"):
             assert placeholder not in body, f"{op} 里有未替换的占位符 {placeholder}"
 
 
@@ -1076,7 +1094,7 @@ def test_rename_assets_dry_run_reports_the_plan_and_changes_nothing():
 
 
 def test_rename_assets_refuses_a_batch_that_collapses_to_one_name():
-    """真机踩过的坑：pattern 写宽了会让一批资产收敛到同一个目标名。
+    r"""真机踩过的坑：pattern 写宽了会让一批资产收敛到同一个目标名。
 
     第一次真跑时 pattern=r"_\d+$" + replacement="" 把 SM_Item_01/02/03
     全变成 SM_Item，只有第一个成功、另外两个失败，而且这种「成功一半」
@@ -1191,5 +1209,201 @@ def test_rename_assets_skips_assets_the_pattern_does_not_match():
         result = payload["result"]
         assert result["count"] == 1, result
         assert result["skipped"] == 1, result
+    finally:
+        fake_unreal.uninstall()
+
+
+# ---- 第五轮：材质实例参数 ----
+
+def test_get_material_params_lists_all_four_kinds():
+    """参数名是改参数的前提：实例上到底有哪些参数，只能靠这一次枚举。"""
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "get_material_params", {"asset": "/Game/Mats/MI_Rock_A"})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["scalar"]["Roughness"] == 0.5
+        assert result["vector"]["Tint"] == [1.0, 0.5, 0.25, 1.0]
+        assert result["texture"]["Albedo"] == "/Engine/EngineResources/DefaultTexture"
+        assert result["static_switch"]["UseTint"] is False
+        assert result["total"] == 5
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_defaults_to_dry_run_and_changes_nothing():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        before = eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"]
+        payload = _run(backend, "set_material_params",
+                       {"asset": "/Game/Mats/MI_Rock_A", "scalars": {"Roughness": 0.9}})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["dry_run"] is True
+        assert payload["result"]["count"] == 1
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"] == before
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_judges_success_by_readback_not_return_value():
+    """真机上这个 setter 写成功了也返回 False。成败必须以回读为准。
+
+    桩照抄了这个怪行为（恒返回 False），所以只要模板改成"看返回值"这条就会红。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        payload = _run(backend, "set_material_params",
+                       {"asset": "/Game/Mats/MI_Rock_A", "scalars": {"Roughness": 0.75},
+                        "dry_run": False})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["applied"], result
+        item = result["applied"][0]
+        assert item["returned"] is False, "桩应该照抄真引擎恒返回 False 的行为"
+        assert abs(item["readback"] - 0.75) < 1e-6, item["readback"]
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"] == 0.75
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_rejects_unknown_names_before_writing_anything():
+    """写错参数名在真机上不报错，会静默写进空气并读回默认值 1.0。
+
+    所以必须在动手之前用枚举出的名字挡住。
+    """
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        payload = _run(backend, "set_material_params",
+                       {"asset": "/Game/Mats/MI_Rock_A",
+                        "scalars": {"NoSuchParam": 1.0}, "dry_run": False})
+        assert payload["ok"] is False, payload
+        assert "不存在" in payload["error"]
+        assert "NoSuchParam" in payload["error"]
+        assert "NoSuchParam" not in eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_refuses_to_touch_a_parent_material():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "set_material_params",
+                       {"asset": "/Game/Mats/M_Rock", "scalars": {"Roughness": 0.9},
+                        "dry_run": False})
+        assert payload["ok"] is False, payload
+        assert "材质实例" in payload["error"]
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_batch_defaults_to_dry_run():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        before_a = eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"]
+        before_b = eas.material_params["/Game/Mats/MI_Rock_B"]["scalar"]["Roughness"]
+        payload = _run(backend, "set_material_params_batch", {
+            "pairs": [{"asset": "/Game/Mats/MI_Rock_A", "params": {"Roughness": 0.1}},
+                      {"asset": "/Game/Mats/MI_Rock_B", "params": {"Roughness": 0.2}}]})
+        assert payload["ok"] is True, payload.get("error")
+        assert payload["result"]["dry_run"] is True
+        assert payload["result"]["count"] == 2
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"] == before_a
+        assert eas.material_params["/Game/Mats/MI_Rock_B"]["scalar"]["Roughness"] == before_b
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_batch_applies_to_every_target():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        payload = _run(backend, "set_material_params_batch", {
+            "pairs": [{"asset": "/Game/Mats/MI_Rock_A", "params": {"Roughness": 0.1}},
+                      {"asset": "/Game/Mats/MI_Rock_B", "params": {"Roughness": 0.2}}],
+            "dry_run": False})
+        assert payload["ok"] is True, payload.get("error")
+        result = payload["result"]
+        assert result["applied_count"] == 2
+        assert result["failed_count"] == 0
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"] == 0.1
+        assert eas.material_params["/Game/Mats/MI_Rock_B"]["scalar"]["Roughness"] == 0.2
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_batch_shared_scalars_apply_to_all():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        payload = _run(backend, "set_material_params_batch", {
+            "pairs": [{"asset": "/Game/Mats/MI_Rock_A", "params": {}},
+                      {"asset": "/Game/Mats/MI_Rock_B", "params": {}}],
+            "scalars": {"Metallic": 0.6}, "dry_run": False})
+        assert payload["ok"] is True, payload.get("error")
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Metallic"] == 0.6
+        assert eas.material_params["/Game/Mats/MI_Rock_B"]["scalar"]["Metallic"] == 0.6
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_batch_refuses_the_whole_batch_on_one_missing_asset():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    module = fake_unreal.install()
+    try:
+        eas = module.get_editor_subsystem(module.EditorAssetSubsystem)
+        before = eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"]
+        payload = _run(backend, "set_material_params_batch", {
+            "pairs": [{"asset": "/Game/Mats/MI_Rock_A", "params": {"Roughness": 0.1}},
+                      {"asset": "/Game/Mats/MI_DoesNotExist", "params": {"Roughness": 0.2}}],
+            "dry_run": False})
+        assert payload["ok"] is False, payload
+        assert "MI_DoesNotExist" in payload["error"]
+        assert eas.material_params["/Game/Mats/MI_Rock_A"]["scalar"]["Roughness"] == before
+    finally:
+        fake_unreal.uninstall()
+
+
+def test_set_material_params_batch_refuses_a_non_instance_in_the_batch():
+    import fake_unreal
+
+    backend = RemoteExecutionBackend()
+    fake_unreal.install()
+    try:
+        payload = _run(backend, "set_material_params_batch", {
+            "pairs": [{"asset": "/Game/Mats/MI_Rock_A", "params": {"Roughness": 0.1}},
+                      {"asset": "/Game/Mats/M_Rock", "params": {"Roughness": 0.2}}],
+            "dry_run": False})
+        assert payload["ok"] is False, payload
+        assert "不是材质实例" in payload["error"]
     finally:
         fake_unreal.uninstall()
