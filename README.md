@@ -190,6 +190,14 @@ the client must issue `IP_ADD_MEMBERSHIP` itself *and* bind port 6766 — multic
 delivery matches on group address plus port. Binding a random port never receives
 anything.
 
+**The TTL is also 0 by default**, and per the engine's own header comment, *0 is
+limited to the local host*. So "remote" execution is machine-local on two
+independent settings out of the box, not one. For cross-machine use, raise the TTL
+as well as the bind address.
+
+Both traps, with line numbers into the 5.8 source so you can check them instead of
+trusting me: **[docs/two-protocol-traps.md](https://github.com/rfioly/ue-remote-exec/blob/main/docs/two-protocol-traps.md)**.
+
 Both were found by reading `PythonScriptRemoteExecution.cpp`, which is also where
 the inverted TCP direction comes from.
 
@@ -222,7 +230,8 @@ ue5-editor-agent/
 │   ├── mcp_server.py    MCP server over stdio, reuses the same tools
 │   ├── cli.py           demo / check / once / chat
 │   └── backends/        remote_exec (real engine) / mock (offline)
-├── ue5_remote.py        Remote Execution client: discovery + TCP command channel
+├── ue5_remote.py        Remote Execution client (also published as `ue-remote-exec`)
+│                        — discovery + TCP command channel
 ├── eval/                eval cases + runner (judged by engine state, not an LLM)
 ├── examples/            small runnable scripts
 ├── docs/                architecture / tools / screenshot / pitfalls
@@ -257,6 +266,7 @@ python tests/run_all.py                                            # 151 个测�
 
 - 工具全清单与每个工具的设计理由：[docs/tools.md](docs/tools.md)
 - 架构、消息流、为什么模板不用 `str.format`：[docs/architecture.md](docs/architecture.md)
+- 两个协议坑（带 5.8 源码行号）：[两协议坑](https://github.com/rfioly/ue-remote-exec/blob/main/docs/two-protocol-traps.md)
 - 截图是怎么拍出来的，以及为什么 `AutomationLibrary` 那条路是死路：[docs/screenshot.md](docs/screenshot.md)
 - 开发中踩过的 32 个坑：[docs/pitfalls.md](docs/pitfalls.md)
 - 版本历史：[CHANGELOG.md](CHANGELOG.md)
