@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-01
+
+0.2.0 shipped without `ue5_remote.py`. Every `pip install` user hit
+`No module named 'ue5_remote'` the first time the agent talked to a real editor;
+all 151 tests were green because the repo root was on `sys.path`. Found by
+installing 0.2.0 from PyPI into a clean venv and running `ue5-agent check`.
+
+### Fixed
+
+- **`py-modules = ["ue5_remote"]`** — `ue5_remote.py` sits at the repo root and
+  is imported lazily by the `remote_exec` backend. `[tool.setuptools] packages`
+  only listed `ue5_agent` and `ue5_agent.backends`, so the file never entered
+  the wheel. This broke every remote-editor call for installed users while the
+  test suite stayed green.
+- **`serverInfo.version`** now derives from `ue5_agent.__version__` instead of a
+  hand-written `"0.1.0"`. Clients were told 0.1.0 while running 0.2.0, which
+  makes bug reports impossible to match to a release.
+
+### Changed
+
+- **README links are absolute.** PyPI only renders the README body — it does not
+  serve the repository — so `](docs/tools.md)` and friends were 404 on the
+  project page while working on GitHub. Images now use
+  `raw.githubusercontent.com`, because `github.com/.../blob/...` returns an HTML
+  page and renders as a broken image.
+
+### Added
+
+- **`tests/test_packaging.py`** (4 tests) — asserts that any root module imported
+  from `ue5_agent/` is declared in `py-modules`, that `pyproject.toml` and
+  `__version__` agree, that the README has no relative links, and that README
+  images are byte-serving URLs rather than HTML pages. These are the checks that
+  would have caught all three bugs above.
+- **`tests/check_installed_package.py`** and a `package` CI job — builds the
+  wheel, installs it into a fresh venv, then imports it **from a directory that
+  is not the checkout** and asserts every module resolved out of
+  `site-packages`. Verified by removing `py-modules` again: the job fails with
+  the same `No module named 'ue5_remote'` a user would see. The first draft of
+  this job ran `import ue5_remote` from the repo root and printed the repo path
+  — a green check that proved nothing.
+
 ## [0.2.0] — 2026-11-30
 
 The release where the tool went from "spawn a light" to "operate a level".
@@ -98,5 +139,6 @@ First working version: `get_editor_state`, `list_actors`, `spawn_actor`,
 tools. Nine tools, 57 tests, MCP server over stdio, and a `ScriptedLLM` so the
 agent loop can be tested without an API key.
 
+[0.2.1]: https://github.com/rfioly/ue5-editor-agent/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/rfioly/ue5-editor-agent/releases/tag/v0.2.0
 [0.1.0]: https://github.com/rfioly/ue5-editor-agent/releases/tag/v0.1.0

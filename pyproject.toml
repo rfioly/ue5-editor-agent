@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ue5-editor-agent"
-version = "0.2.0"
+version = "0.2.1"
 description = "Drive the Unreal Engine 5 editor from an LLM agent over the built-in Python Remote Execution channel - no C++ plugin, no project changes."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -37,3 +37,9 @@ ue5-agent = "ue5_agent.cli:main"
 
 [tool.setuptools]
 packages = ["ue5_agent", "ue5_agent.backends"]
+py-modules = ["ue5_remote"]
+# ue5_remote.py sits at the repo root and is imported by the remote_exec
+# backend. Without this line it is silently left out of the wheel, and every
+# `pip install ue5-editor-agent` user gets "No module named ue5_remote" the
+# first time they talk to a real editor. Found by installing 0.2.0 from PyPI
+# into a clean venv and running `ue5-agent check`.

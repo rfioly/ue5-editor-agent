@@ -50,6 +50,24 @@ def test_initialize_handshake():
     assert result["serverInfo"]["name"] == "ue5-agent"
 
 
+def test_server_info_version_matches_the_package_version():
+    """serverInfo.version 必须等于 ue5_agent.__version__。
+
+    原来这里是手写的 "0.1.0"，包发到 0.2.0 后客户端在 initialize 里仍看到
+    0.1.0。排查线上问题时按版本号找代码会直接找错 —— 版本号只该有一个来源。
+    """
+    from ue5_agent import __version__
+
+    responses, _ = drive([{
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05"},
+    }])
+    reported = responses[0]["result"]["serverInfo"]["version"]
+    assert reported == __version__, (
+        f"serverInfo.version={reported} 与包版本 {__version__} 不一致"
+    )
+
+
 def test_initialize_falls_back_for_unknown_protocol():
     """客户端要一个我们不认识的版本时，回默认版本而不是报错。"""
     responses, _ = drive([{

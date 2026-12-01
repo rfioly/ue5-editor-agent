@@ -2,9 +2,9 @@
 
 [![ci](https://github.com/rfioly/ue5-editor-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/rfioly/ue5-editor-agent/actions/workflows/ci.yml)
 [![pypi](https://img.shields.io/pypi/v/ue5-editor-agent.svg)](https://pypi.org/project/ue5-editor-agent/)
-[![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](pyproject.toml)
+[![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://github.com/rfioly/ue5-editor-agent/blob/main/pyproject.toml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/rfioly/ue5-editor-agent/blob/main/LICENSE)
+[![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](https://github.com/rfioly/ue5-editor-agent/blob/main/pyproject.toml)
 
 **Drive the Unreal Engine 5 editor from an LLM agent — no C++ plugin, no project
 changes, nothing to install into your `.uproject`.**
@@ -20,7 +20,7 @@ an **MCP server**, so Claude Code / Cursor / Codex can drive the editor too.
 
 | | |
 |---|---|
-| ![viewport screenshot taken by the agent](docs/screenshot.png) | **The agent can see its own work.**<br>`screenshot` spawns a temporary `SceneCapture2D` at your current viewport camera, renders into a transient `TextureRenderTarget2D` (never saved into the level), exports a PNG, then deletes the actor. No leftover actors, no dirty packages. Works without PIE and without the automation test framework. |
+| ![viewport screenshot taken by the agent](https://raw.githubusercontent.com/rfioly/ue5-editor-agent/main/docs/screenshot.png) | **The agent can see its own work.**<br>`screenshot` spawns a temporary `SceneCapture2D` at your current viewport camera, renders into a transient `TextureRenderTarget2D` (never saved into the level), exports a PNG, then deletes the actor. No leftover actors, no dirty packages. Works without PIE and without the automation test framework. |
 
 ## Install
 
@@ -53,7 +53,7 @@ And it can act on whatever you have **selected** in the viewport
 pointing at something and an agent changing it: no label needs to be typed out.
 
 Destructive operations default to a dry run. Full list in
-**[docs/tools.md](docs/tools.md)**.
+**[docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md)**.
 
 ## Quick start
 
@@ -101,7 +101,7 @@ modify your current level, and it deliberately scripts one wrong class name so y
 can watch the agent read the error and correct itself.
 
 ```bash
-python tests/run_all.py            # 151 tests, zero dependencies
+python tests/run_all.py            # 156 tests, zero dependencies
 python eval/run_eval.py --self-test
 ue5-agent --help                   # demo / check / once / chat
 ```
@@ -126,7 +126,7 @@ is ever written to stdout except JSON-RPC.
 
 ## Examples
 
-Four short scripts in [`examples/`](examples/) that do the things people actually ask
+Four short scripts in [`examples/`](https://github.com/rfioly/ue5-editor-agent/tree/main/examples) that do the things people actually ask
 for, written as starting points rather than demos:
 
 ```bash
@@ -147,12 +147,13 @@ Measured against a **live UE 5.8.2 editor on Windows 10**, not a mock:
 | | |
 |---|---|
 | Tools exercised end to end | all 31 |
-| Tests | 151, zero third-party dependencies |
+| Tests | 156, zero third-party dependencies |
 | CI | Windows + Linux × Python 3.9 / 3.11 / 3.13 |
+| Installed from the built wheel | asserted in CI, imported from a directory outside the checkout |
 | Lines of Python | ~8,400 across `ue5_agent/` and `tests/` |
 
-Each tool's confirmed behaviour is listed in [docs/tools.md](docs/tools.md); the 32
-traps found along the way are in [docs/pitfalls.md](docs/pitfalls.md).
+Each tool's confirmed behaviour is listed in [docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md); the 34
+traps found along the way are in [docs/pitfalls.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/pitfalls.md).
 
 **Not yet verified:** more than one editor open at a time (the first discovered
 node wins), operations running for tens of seconds (timeout edges), and screenshots
@@ -170,7 +171,7 @@ There is a fake `unreal` module in `tests/` so generated snippets can be execute
 offline for real, which is the only thing that catches runtime errors without an
 editor.
 
-→ **[docs/architecture.md](docs/architecture.md)** for the full picture, including
+→ **[docs/architecture.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/architecture.md)** for the full picture, including
 why the templates use `string.Template` instead of `str.format`, and why output
 trimming happens in one place.
 
@@ -235,7 +236,7 @@ ue5-editor-agent/
 ├── eval/                eval cases + runner (judged by engine state, not an LLM)
 ├── examples/            small runnable scripts
 ├── docs/                architecture / tools / screenshot / pitfalls
-└── tests/               run_all.py + fake_unreal.py + 151 tests
+└── tests/               run_all.py + fake_unreal.py + 156 tests
 ```
 
 Zero third-party dependencies — not even `requests`, all standard library. `pytest
@@ -257,20 +258,20 @@ pip install ue5-editor-agent
 ue5-agent check                                                    # 连上编辑器
 ue5-agent once "在场景里 (500,0,300) 加一盏点光源，然后截图给我看"    # 需要 LLM_API_KEY
 python run_demo_live.py                                            # 没有 API Key 也能跑
-python tests/run_all.py                                            # 151 个测试，零依赖
+python tests/run_all.py                                            # 156 个测试，零依赖
 ```
 
 编辑器侧只有两步：`编辑 → 插件` 勾上 **Python Editor Script Plugin** 与
 **Editor Scripting Utilities**；`编辑 → 项目设置`（是项目设置，不是编辑器偏好设置）
 搜 `Python`，勾上 **Enable Remote Execution?** 与 **Develop Mode**，然后**重启编辑器**。
 
-- 工具全清单与每个工具的设计理由：[docs/tools.md](docs/tools.md)
-- 架构、消息流、为什么模板不用 `str.format`：[docs/architecture.md](docs/architecture.md)
+- 工具全清单与每个工具的设计理由：[docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md)
+- 架构、消息流、为什么模板不用 `str.format`：[docs/architecture.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/architecture.md)
 - 两个协议坑（带 5.8 源码行号）：[两协议坑](https://github.com/rfioly/ue-remote-exec/blob/main/docs/two-protocol-traps.md)
-- 截图是怎么拍出来的，以及为什么 `AutomationLibrary` 那条路是死路：[docs/screenshot.md](docs/screenshot.md)
-- 开发中踩过的 32 个坑：[docs/pitfalls.md](docs/pitfalls.md)
-- 版本历史：[CHANGELOG.md](CHANGELOG.md)
+- 截图是怎么拍出来的，以及为什么 `AutomationLibrary` 那条路是死路：[docs/screenshot.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/screenshot.md)
+- 开发中踩过的 34 个坑：[docs/pitfalls.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/pitfalls.md)
+- 版本历史：[CHANGELOG.md](https://github.com/rfioly/ue5-editor-agent/blob/main/CHANGELOG.md)
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/rfioly/ue5-editor-agent/blob/main/LICENSE).

@@ -31,7 +31,13 @@ from .config import Config
 from .tools import build_tools, execute_tool, tool_schemas
 
 SERVER_NAME = "ue5-agent"
-SERVER_VERSION = "0.1.0"
+# 从包的 __version__ 取，不再手写。原来这里硬编码 "0.1.0"，0.2.0 发布后
+# 客户端在 initialize 里看到的仍是 0.1.0 —— 排查线上问题时按版本号找对应
+# 代码会直接找错。版本号只该有一个来源。
+try:
+    from . import __version__ as SERVER_VERSION
+except ImportError:  # pragma: no cover
+    SERVER_VERSION = "0.0.0"
 DEFAULT_PROTOCOL = "2024-11-05"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 

@@ -41,3 +41,64 @@ jobs:
         run: python tests/run_all.py
       - name: Run eval self-test
         run: python eval/run_eval.py --self-test
+
+  # 0.2.0 发到 PyPI 之后才发现的：ue5_remote.py 躺在仓库根目录，
+  # [tool.setuptools] packages 里没有它，wheel 里就没有这个文件。仓库里跑测试
+  # 全绿（根目录在 sys.path 上），pip 装完第一次连编辑器就
+  # ModuleNotFoundError —— 评测不出货，只有装一遍才知道。
+  # 这个 job 就是「装一遍」：从构建产物装进干净 venv，换个工作目录，
+  # 验证模块在、CLI 能起、离线的 demo 能跑完。
+  package:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Install the wheel into a clean venv
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="$RUNNER_TEMP/fresh/Scripts/python.exe"
+          else
+            PY="$RUNNER_TEMP/fresh/bin/python"
+          fi
+          "$PY" -m pip install --disable-pip-version-check dist/*.whl
+          # Run from a directory that is NOT the checkout, so anything that
+          # still resolves against the working tree shows up as a failure
+          # instead of a false pass.
+          # (First draft imported ue5_remote straight from the repo root and
+          # printed the repo path -- a green check proving nothing.)
+          mkdir -p "$RUNNER_TEMP/elsewhere"
+          cd "$RUNNER_TEMP/elsewhere"
+          "$PY" "$GITHUB_WORKSPACE/tests/check_installed_package.py"
+      - name: Smoke-test the installed CLI from an unrelated directory
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="$RUNNER_TEMP/fresh/Scripts"
+            PY="$BIN/python.exe"
+          else
+            BIN="$RUNNER_TEMP/fresh/bin"
+            PY="$BIN/python"
+          fi
+          # Deliberately not the repo root: if anything still depends on the
+          # working tree being importable, this is where it shows up.
+          mkdir -p "$RUNNER_TEMP/elsewhere"
+          cd "$RUNNER_TEMP/elsewhere"
+          "$BIN/ue5-agent" --help
+          UE5_AGENT_BACKEND=mock "$BIN/ue5-agent" demo

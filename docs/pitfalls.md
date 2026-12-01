@@ -223,3 +223,25 @@ because it sends you looking at the wrong thing.
 was about to report success, which looks like a connection failure. All console
 output now uses ASCII markers (`[ok]` / `[x]`) and those two characters no longer
 appear in the source.
+
+## Packaging
+
+**33. A module at the repo root is invisible to a green test suite.** `ue5_remote.py`
+sits beside `pyproject.toml`, and the `remote_exec` backend imports it lazily.
+`[tool.setuptools] packages` listed only `ue5_agent` and `ue5_agent.backends`, so
+the file never entered the wheel — but `tests/run_all.py` puts the repo root on
+`sys.path`, so all 151 tests passed while every `pip install` user got
+`No module named 'ue5_remote'` on their first real editor call. The fix is one
+line, `py-modules = ["ue5_remote"]`; the lesson is that a test suite which runs
+from the working tree cannot see packaging bugs at all. It has to be installed
+and imported from somewhere else.
+
+**34. Installing into a venv and importing is not enough — you have to leave the
+repo directory.** The first version of the `package` CI job built the wheel,
+installed it, and ran `import ue5_remote`, which printed
+`D:\_work\agent\ue5_remote.py` — the working tree, because the checkout was still
+`cwd` and therefore still `sys.path[0]`. It passed. The version that actually
+catches the bug does `cd "$RUNNER_TEMP/elsewhere"` first and then asserts that
+`Path(mod.__file__).parent` contains `site-packages`, so a working-tree import
+fails the assertion instead of satisfying it. Verified by deleting `py-modules`
+again: the job fails with the same `ModuleNotFoundError` a user sees.
