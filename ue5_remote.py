@@ -80,10 +80,46 @@ VERSION = 1
 MULTICAST_GROUP = "239.0.0.1"
 MULTICAST_PORT = 6766
 
-# 0x9800000C = SIO_UDP_CONNRESET。Windows 上给没人监听的端口发 UDP 会收到 ICMP
-# 端口不可达，系统把它转成 WSAECONNRESET(10054) 报在下一次 recvfrom 上，
-# 会把接收循环直接打断。必须关掉。
+# 0x9800000C = SIO_UDP_CONNRESET。这里只作为"意图"留存，真正的关闭逻辑见
+# _disable_udp_conn_reset()——socket.ioctl() 根本用不了这个常量。
 SIO_UDP_CONNRESET = 0x9800000C
+
+
+def _disable_udp_conn_reset(sock):
+    """让 Windows 不要在这个 UDP socket 上报 ICMP 端口不可达。
+
+    最直觉的写法是错的：CPython 的 socket.ioctl() 只接受三个控制码
+    （SIO_RCVALL / SIO_KEEPALIVE_VALS / SIO_LOOPBACK_FAST_PATH），
+    SIO_UDP_CONNRESET 不在其中，会抛 ValueError: invalid ioctl command——
+    而外面顺手写的 except OSError 连这个都接不住。
+
+    所以直接调 WSAIoctl。失败了也无所谓：接收循环本来就把
+    ConnectionResetError 当作"这一轮还没有数据"，这也正是它唯一的作用。
+    """
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return
+    try:
+        ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+        ws2.WSAIoctl.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        ws2.WSAIoctl.restype = ctypes.c_int
+        disabled = wintypes.BOOL(False)
+        returned = wintypes.DWORD(0)
+        ws2.WSAIoctl(
+            ctypes.c_void_p(int(sock.fileno())), SIO_UDP_CONNRESET,
+            ctypes.byref(disabled), ctypes.sizeof(disabled),
+            None, 0, ctypes.byref(returned), None, None,
+        )
+    except Exception:
+        pass
 
 
 def make_source_id() -> str:
@@ -145,10 +181,7 @@ def make_multicast_socket(bind_addr: str, iface: str | None, group: str, port: i
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.ioctl(SIO_UDP_CONNRESET, 0)      # 防止 ICMP 反射打断接收循环
-    except (OSError, AttributeError, ValueError):
-        pass
+    _disable_udp_conn_reset(sock)
 
     sock.bind((bind_addr, port))
 

@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] — 2026-12-01
+
+A documentation-and-correctness release. No new tools. The transport had a line
+that had never done anything, and the write-up about it was wrong.
+
+### Fixed
+
+- **`sock.ioctl(SIO_UDP_CONNRESET, 0)` was dead code.** CPython's
+  `socket.ioctl()` accepts exactly three control codes — `SIO_RCVALL`,
+  `SIO_KEEPALIVE_VALS`, `SIO_LOOPBACK_FAST_PATH` — and raises
+  `ValueError: invalid ioctl command 2550136844` for anything else. The call sat
+  inside `except (OSError, AttributeError, ValueError): pass`, so it raised and
+  was swallowed on every single invocation since it was written. `WSAIoctl` via
+  `ctypes` does work (`rc=0`, `GetLastError=0`) and is what the code does now.
+  `tests/test_wire.py` fails if the old line comes back — verified by restoring
+  it and watching `160 通过` become `159 通过 / 失败 1`.
+
+### Changed
+
+- **The protocol write-up grew from two traps to five** and moved to
+  `docs/remote-execution-traps.md` in the `ue-remote-exec` repository. Trap 1 is
+  new and, as far as I can tell, undocumented: Epic's own client
+  (`Engine/Plugins/Experimental/PythonScriptPlugin/Content/Python/remote_execution.py`,
+  649 lines, zero docs mentions) decides a frame is complete when `recv(8192)`
+  returns fewer than 8192 bytes — so a `command_result` of exactly 8192 bytes
+  hangs forever, and awkward splits produce `Unterminated string` / `Extra data`.
+- **README's trap section now says "five"** and no longer repeats the ICMP claim
+  that the `ioctl` was protecting against: ICMP port-unreachable comes from
+  unicast sends, and discovery only sends to the multicast group.
+
 ## [0.2.1] — 2026-12-01
 
 0.2.0 shipped without `ue5_remote.py`. Every `pip install` user hit
@@ -139,6 +169,7 @@ First working version: `get_editor_state`, `list_actors`, `spawn_actor`,
 tools. Nine tools, 57 tests, MCP server over stdio, and a `ScriptedLLM` so the
 agent loop can be tested without an API key.
 
+[0.2.2]: https://github.com/rfioly/ue5-editor-agent/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/rfioly/ue5-editor-agent/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/rfioly/ue5-editor-agent/releases/tag/v0.2.0
 [0.1.0]: https://github.com/rfioly/ue5-editor-agent/releases/tag/v0.1.0

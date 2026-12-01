@@ -245,3 +245,16 @@ catches the bug does `cd "$RUNNER_TEMP/elsewhere"` first and then asserts that
 `Path(mod.__file__).parent` contains `site-packages`, so a working-tree import
 fails the assertion instead of satisfying it. Verified by deleting `py-modules`
 again: the job fails with the same `ModuleNotFoundError` a user sees.
+
+**35. A `try/except` that catches `ValueError` around a call that always raises
+`ValueError` is not error handling, it is a comment.** `ue5_remote.py` carried
+`sock.ioctl(SIO_UDP_CONNRESET, 0)` inside `except (OSError, AttributeError,
+ValueError): pass`. CPython's `socket.ioctl()` supports exactly three control
+codes — `SIO_RCVALL`, `SIO_KEEPALIVE_VALS`, `SIO_LOOPBACK_FAST_PATH` — and
+`0x9800000C` is not one of them, so the line raised `ValueError` on every call
+and the `except` swallowed it. The comment above it said "must be turned off";
+nothing was ever turned off. The real protection was, and is, `except
+ConnectionResetError: continue` in `collect()`. The fix calls `WSAIoctl` through
+`ctypes` — which does return `0` — and `tests/test_wire.py` fails if anyone puts
+the old line back. **A silent `except` around an unverified call is
+indistinguishable from a no-op, and it will outlive everyone who knew better.**

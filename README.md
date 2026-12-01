@@ -101,7 +101,7 @@ modify your current level, and it deliberately scripts one wrong class name so y
 can watch the agent read the error and correct itself.
 
 ```bash
-python tests/run_all.py            # 156 tests, zero dependencies
+python tests/run_all.py            # 160 tests, zero dependencies
 python eval/run_eval.py --self-test
 ue5-agent --help                   # demo / check / once / chat
 ```
@@ -147,12 +147,12 @@ Measured against a **live UE 5.8.2 editor on Windows 10**, not a mock:
 | | |
 |---|---|
 | Tools exercised end to end | all 31 |
-| Tests | 156, zero third-party dependencies |
+| Tests | 160, zero third-party dependencies |
 | CI | Windows + Linux × Python 3.9 / 3.11 / 3.13 |
 | Installed from the built wheel | asserted in CI, imported from a directory outside the checkout |
 | Lines of Python | ~8,400 across `ue5_agent/` and `tests/` |
 
-Each tool's confirmed behaviour is listed in [docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md); the 34
+Each tool's confirmed behaviour is listed in [docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md); the 35
 traps found along the way are in [docs/pitfalls.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/pitfalls.md).
 
 **Not yet verified:** more than one editor open at a time (the first discovered
@@ -175,32 +175,43 @@ editor.
 why the templates use `string.Template` instead of `str.format`, and why output
 trimming happens in one place.
 
-## Two protocol traps, dug out of the engine source
+## Five protocol traps, dug out of the engine source
 
-**`MulticastBindAddress` is used as three different things** — bind address, join
-interface, and egress interface — all from one value, which defaults to
-`127.0.0.1` in 5.8. So the editor only joins the multicast group on the loopback
-NIC. This project matches that by also setting the outbound interface to loopback
-(see `build_strategies()` in `ue5_remote.py`, which tries loopback-first, then
-default, then each real NIC). If it ever stops connecting, set
-`Project Settings → Plugins → Python → Python Remote Execution → Advanced →
-Multicast Bind Address = 0.0.0.0` and restart.
+The channel is documented almost entirely by example, and the examples are where it
+goes wrong. Five of them, all visible in the 5.8 source once you know where to look:
 
-**Pong is broadcast back to the multicast group, not unicast to the requester.** So
-the client must issue `IP_ADD_MEMBERSHIP` itself *and* bind port 6766 — multicast
-delivery matches on group address plus port. Binding a random port never receives
-anything.
+**Epic ships a working client and the docs never mention it.**
+`Engine/Plugins/Experimental/PythonScriptPlugin/Content/Python/remote_execution.py` is
+649 lines of pure standard-library client for this exact protocol. `grep -i remote`
+across the plugin's own `SphinxDocs/source/` returns zero hits.
 
-**The TTL is also 0 by default**, and per the engine's own header comment, *0 is
-limited to the local host*. So "remote" execution is machine-local on two
-independent settings out of the box, not one. For cross-machine use, raise the TTL
-as well as the bind address.
+**That client has a framing bug at 8192 bytes.** It decides a message is complete when
+`recv()` returns fewer bytes than `DEFAULT_RECEIVE_BUFFER_SIZE` (8192). A result of
+exactly 8192 bytes hangs it forever; a badly split one gives
+`Unterminated string`; two queued results give `Extra data`. Parse by structure, not by
+size.
 
-Both traps, with line numbers into the 5.8 source so you can check them instead of
-trusting me: **[docs/two-protocol-traps.md](https://github.com/rfioly/ue-remote-exec/blob/main/docs/two-protocol-traps.md)**.
+**The TCP connection goes backwards.** The editor is the TCP *client* —
+`PythonScriptRemoteExecution.cpp:465` calls `Connect`, not `Listen`. You listen, send
+`open_connection` over UDP, and accept. Give it thirty seconds: the reference client
+retries 6 × 5s and re-sends `open_connection` before every attempt.
 
-Both were found by reading `PythonScriptRemoteExecution.cpp`, which is also where
-the inverted TCP direction comes from.
+**`MulticastBindAddress` is used as three things** — bind address, join interface, and
+egress interface — all from one value, which defaults to `127.0.0.1`. And
+`RemoteExecutionMulticastTtl` defaults to `0`, which means local host only. So "remote"
+execution is machine-local on two independent settings out of the box. This project
+matches the default by setting the outbound interface to loopback and trying it first
+(see `build_strategies()` in `ue5_remote.py`).
+
+**`ioctl(SIO_UDP_CONNRESET, 0)` is dead code.** CPython supports three ioctls and that
+is not one of them — it raises `ValueError`, which most `except OSError` clauses let
+escape. And the problem it claims to solve mostly does not exist here: ICMP
+port-unreachable comes from *unicast* sends, and discovery only ever sends to the
+multicast group. What actually keeps the loop alive is `except ConnectionResetError:
+continue` on the receive side.
+
+All five, with line numbers into the 5.8 source so you can check them instead of
+trusting me: **[docs/remote-execution-traps.md](https://github.com/rfioly/ue-remote-exec/blob/main/docs/remote-execution-traps.md)**.
 
 ## How this compares
 
@@ -236,7 +247,7 @@ ue5-editor-agent/
 ├── eval/                eval cases + runner (judged by engine state, not an LLM)
 ├── examples/            small runnable scripts
 ├── docs/                architecture / tools / screenshot / pitfalls
-└── tests/               run_all.py + fake_unreal.py + 156 tests
+└── tests/               run_all.py + fake_unreal.py + 160 tests
 ```
 
 Zero third-party dependencies — not even `requests`, all standard library. `pytest
@@ -258,7 +269,7 @@ pip install ue5-editor-agent
 ue5-agent check                                                    # 连上编辑器
 ue5-agent once "在场景里 (500,0,300) 加一盏点光源，然后截图给我看"    # 需要 LLM_API_KEY
 python run_demo_live.py                                            # 没有 API Key 也能跑
-python tests/run_all.py                                            # 156 个测试，零依赖
+python tests/run_all.py                                            # 160 个测试，零依赖
 ```
 
 编辑器侧只有两步：`编辑 → 插件` 勾上 **Python Editor Script Plugin** 与
@@ -267,9 +278,9 @@ python tests/run_all.py                                            # 156 个测�
 
 - 工具全清单与每个工具的设计理由：[docs/tools.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/tools.md)
 - 架构、消息流、为什么模板不用 `str.format`：[docs/architecture.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/architecture.md)
-- 两个协议坑（带 5.8 源码行号）：[两协议坑](https://github.com/rfioly/ue-remote-exec/blob/main/docs/two-protocol-traps.md)
+- 两个协议坑（带 5.8 源码行号）：[五个协议坑](https://github.com/rfioly/ue-remote-exec/blob/main/docs/remote-execution-traps.md)
 - 截图是怎么拍出来的，以及为什么 `AutomationLibrary` 那条路是死路：[docs/screenshot.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/screenshot.md)
-- 开发中踩过的 34 个坑：[docs/pitfalls.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/pitfalls.md)
+- 开发中踩过的 35 个坑：[docs/pitfalls.md](https://github.com/rfioly/ue5-editor-agent/blob/main/docs/pitfalls.md)
 - 版本历史：[CHANGELOG.md](https://github.com/rfioly/ue5-editor-agent/blob/main/CHANGELOG.md)
 
 ## License

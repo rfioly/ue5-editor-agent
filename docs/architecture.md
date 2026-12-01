@@ -117,7 +117,7 @@ Two implementation details worth knowing:
 ## Protocol quirks that will bite you
 
 Two of them, both dug out of the engine source — see
-[the two protocol traps](../README.md#two-protocol-traps-dug-out-of-the-engine-source)
+[the five protocol traps](../README.md#five-protocol-traps-dug-out-of-the-engine-source)
 in the README. Short version: `MulticastBindAddress` is reused as bind address,
 join interface, and egress interface simultaneously (5.8 defaults it to
 `127.0.0.1`), and pong is broadcast back to the multicast group rather than
